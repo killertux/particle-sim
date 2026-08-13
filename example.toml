@@ -1,0 +1,46 @@
+x_size = 6144
+y_size = 6144
+
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 80.0
+force_scale = 1.0
+
+[[particles]]
+color = "#1908ab"
+count = 1000
+
+[[particles]]
+color = "#458ee7"
+count = 1000
+
+[[particles]]
+color = "#b0fb65"
+count = 1000
+
+[[sources]]
+particle = "#b0fb65"
+x = 3072.0
+y = 3072.0
+rate = 10.0
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#b0fb65"
+attraction = 0.98
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#458ee7"
+attraction = -0.5
+
+[[particles-transformations]]
+result = "#b0fb65"
+
+[[particles-transformations.particles]]
+particle = "#1908ab"
+quantity = 1
+
+[[particles-transformations.particles]]
+particle = "#458ee7"
+quantity = 2

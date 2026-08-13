@@ -1,0 +1,1007 @@
+//! Configuration loading and validation (`config.toml`).
+//!
+//! Parses the TOML schema from `REQUIREMENTS.md` §2 into a validated, resolved
+//! [`Config`]: colors are resolved to palette indices, defaults are applied,
+//! and every semantic constraint is checked with a clear error message.
+//! The simulation (M2) consumes [`Config`] directly.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::Path;
+
+use serde::Deserialize;
+
+// ---------------------------------------------------------------------------
+// Color
+// ---------------------------------------------------------------------------
+
+/// An RGB color as `0xRRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Color(u32);
+
+impl Color {
+    /// Parse `"#rrggbb"` (6 hex digits, case-insensitive); else `Err` with a message.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let bytes = s.as_bytes();
+        if s.len() != 7 || bytes[0] != b'#' {
+            return Err(format!(
+                "invalid color {s:?}: expected \"#rrggbb\" (e.g. \"#ff00aa\")"
+            ));
+        }
+        let mut value: u32 = 0;
+        for (i, b) in bytes[1..].iter().enumerate() {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => {
+                    return Err(format!(
+                        "invalid color {s:?}: non-hex digit '{}' at position {}",
+                        *b as char,
+                        i + 1
+                    ));
+                }
+            };
+            value = value * 16 + u32::from(digit);
+        }
+        Ok(Color(value))
+    }
+
+    /// Format as `"#rrggbb"`.
+    pub fn to_hex(self) -> String {
+        format!("#{:06x}", self.0)
+    }
+
+    /// The raw RGB value as `0xRRGGBB`.
+    ///
+    /// Used by later milestones: the recording format stores palette entries
+    /// as `0xRRGGBB` (M3) and the renderer needs RGB channels (M4).
+    pub const fn to_u32(self) -> u32 {
+        self.0
+    }
+
+    /// Construct from a raw `0xRRGGBB` value; the top byte is masked off so
+    /// the `0xRRGGBB` invariant always holds.
+    pub const fn from_u32(v: u32) -> Self {
+        Color(v & 0x00FF_FFFF)
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Color::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw (unvalidated) schema
+// ---------------------------------------------------------------------------
+
+/// TOML shape of the config file. All values are validated in
+/// [`Config::resolve`]; this layer only enforces the schema and defaults.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    x_size: Option<u64>,
+    y_size: Option<u64>,
+    #[serde(default = "default_dt")]
+    dt: f32,
+    #[serde(default = "default_particle_radius")]
+    particle_radius: f32,
+    #[serde(default = "default_interaction_radius_max")]
+    interaction_radius_max: f32,
+    #[serde(default = "default_force_scale")]
+    force_scale: f32,
+    #[serde(default)]
+    particles: Vec<RawParticle>,
+    #[serde(default)]
+    sources: Vec<RawSource>,
+    #[serde(default, rename = "particles-attraction")]
+    particles_attraction: Vec<RawAttraction>,
+    #[serde(default, rename = "particles-transformations")]
+    particles_transformations: Vec<RawTransformation>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawParticle {
+    color: Color,
+    #[serde(default)]
+    count: u32,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawSource {
+    particle: Color,
+    x: f32,
+    y: f32,
+    rate: f32,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawAttraction {
+    particle_a: Color,
+    particle_b: Color,
+    attraction: f32,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawTransformation {
+    result: Color,
+    #[serde(default)]
+    particles: Vec<RawIngredient>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawIngredient {
+    particle: Color,
+    quantity: u32,
+}
+
+fn default_dt() -> f32 {
+    0.1
+}
+fn default_particle_radius() -> f32 {
+    2.0
+}
+fn default_interaction_radius_max() -> f32 {
+    80.0
+}
+fn default_force_scale() -> f32 {
+    1.0
+}
+
+// ---------------------------------------------------------------------------
+// Resolved types
+// ---------------------------------------------------------------------------
+
+/// A validated, resolved configuration. `palette` index == color index used
+/// everywhere else.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub x_size: u32,
+    pub y_size: u32,
+    pub dt: f32,
+    pub particle_radius: f32,
+    pub interaction_radius_max: f32,
+    pub force_scale: f32,
+    pub palette: Vec<Color>,
+    /// Initial particle counts, parallel to `palette`.
+    pub initial_counts: Vec<u32>,
+    pub sources: Vec<Source>,
+    /// `attraction[a][b]`; a missing pair is `0.0`.
+    pub attraction: Vec<Vec<f32>>,
+    pub transformations: Vec<Transformation>,
+}
+
+/// A particle emitter.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub color_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub rate: f32,
+}
+
+/// A particle → particle conversion rule.
+#[derive(Debug, Clone)]
+pub struct Transformation {
+    pub result_index: usize,
+    pub ingredients: Vec<Ingredient>,
+}
+
+/// One ingredient consumed by a transformation.
+#[derive(Debug, Clone)]
+pub struct Ingredient {
+    pub color_index: usize,
+    pub quantity: u32,
+}
+
+/// Errors produced while loading or validating a config.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// The file could not be read.
+    Io(std::io::Error),
+    /// The file is not valid TOML or does not match the schema.
+    Parse(toml::de::Error),
+    /// The TOML is well-formed but semantically invalid; the message is shown to the user.
+    Invalid(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e) => write!(f, "could not read config: {e}"),
+            ConfigError::Parse(e) => write!(f, "invalid config file: {e}"),
+            ConfigError::Invalid(msg) => write!(f, "invalid config: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::Io(e) => Some(e),
+            ConfigError::Parse(e) => Some(e),
+            ConfigError::Invalid(_) => None,
+        }
+    }
+}
+
+impl Config {
+    /// Parse and validate a config from a TOML string.
+    pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(input).map_err(ConfigError::Parse)?;
+        Self::resolve(raw)
+    }
+
+    /// Read and validate a config from a file.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let input = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        Self::from_toml(&input)
+    }
+
+    /// Palette index of a color, if it is defined.
+    pub fn color_index(&self, color: Color) -> Option<usize> {
+        self.palette.iter().position(|&c| c == color)
+    }
+
+    /// Apply every semantic validation rule to a `RawConfig` and produce the
+    /// resolved [`Config`]. Rules are listed in `plans/m1-config-loading.md`.
+    fn resolve(raw: RawConfig) -> Result<Self, ConfigError> {
+        // 1. Required, positive grid size.
+        let x_size = required_positive_u32("x_size", raw.x_size)?;
+        let y_size = required_positive_u32("y_size", raw.y_size)?;
+
+        // 2. Finite, positive scalar parameters; 3. force_scale finite.
+        let dt = positive_finite("dt", raw.dt)?;
+        let particle_radius = positive_finite("particle_radius", raw.particle_radius)?;
+        let interaction_radius_max = positive_finite("interaction_radius_max", raw.interaction_radius_max)?;
+        let force_scale = finite("force_scale", raw.force_scale)?;
+
+        // 4. At least one particle color; 5. no duplicates. Build the palette.
+        if raw.particles.is_empty() {
+            return Err(invalid("no [[particles]] defined (at least one particle color is required)"));
+        }
+        let mut palette = Vec::with_capacity(raw.particles.len());
+        let mut initial_counts = Vec::with_capacity(raw.particles.len());
+        let mut index_of: HashMap<Color, usize> = HashMap::with_capacity(raw.particles.len());
+        for p in &raw.particles {
+            if index_of.contains_key(&p.color) {
+                return Err(invalid(format!(
+                    "duplicate particle color {} defined more than once",
+                    p.color.to_hex()
+                )));
+            }
+            index_of.insert(p.color, palette.len());
+            palette.push(p.color);
+            initial_counts.push(p.count);
+        }
+
+        // Look up a color index, erroring with a message that names the color.
+        let index_of_color = |c: Color| -> Result<usize, ConfigError> {
+            index_of
+                .get(&c)
+                .copied()
+                .ok_or_else(|| invalid(format!("color {} is not defined in [[particles]]", c.to_hex())))
+        };
+
+        // 6, 7, 8. Attraction matrix; first rule wins per unordered pair.
+        let n = palette.len();
+        let mut attraction = vec![vec![0.0f32; n]; n];
+        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        for rule in &raw.particles_attraction {
+            let a = index_of_color(rule.particle_a)?;
+            let b = index_of_color(rule.particle_b)?;
+            if !rule.attraction.is_finite() || !(-1.0..=1.0).contains(&rule.attraction) {
+                return Err(invalid(format!(
+                    "attraction for {} <-> {} must be in [-1, 1], got {}",
+                    rule.particle_a.to_hex(),
+                    rule.particle_b.to_hex(),
+                    rule.attraction
+                )));
+            }
+            let pair = if a <= b { (a, b) } else { (b, a) };
+            if seen_pairs.insert(pair) {
+                attraction[a][b] = rule.attraction;
+                attraction[b][a] = rule.attraction;
+            }
+        }
+
+        // 7, 9. Sources.
+        let mut sources = Vec::with_capacity(raw.sources.len());
+        for (i, s) in raw.sources.iter().enumerate() {
+            let color_index = index_of_color(s.particle)?;
+            if !s.rate.is_finite() || s.rate < 0.0 {
+                return Err(invalid(format!(
+                    "sources[{i}] ({}): rate must be a finite number >= 0, got {}",
+                    s.particle.to_hex(),
+                    s.rate
+                )));
+            }
+            if !s.x.is_finite() || !s.y.is_finite() {
+                return Err(invalid(format!(
+                    "sources[{i}] ({}): position (x, y) must be finite numbers",
+                    s.particle.to_hex()
+                )));
+            }
+            sources.push(Source {
+                color_index,
+                x: s.x,
+                y: s.y,
+                rate: s.rate,
+            });
+        }
+
+        // 7, 10. Transformations.
+        let mut transformations = Vec::with_capacity(raw.particles_transformations.len());
+        for (i, t) in raw.particles_transformations.iter().enumerate() {
+            let result_index = index_of_color(t.result)?;
+            if t.particles.is_empty() {
+                return Err(invalid(format!(
+                    "transformations[{i}] (result {}): must have at least one ingredient",
+                    t.result.to_hex()
+                )));
+            }
+            let mut ingredients = Vec::with_capacity(t.particles.len());
+            for (j, ing) in t.particles.iter().enumerate() {
+                let color_index = index_of_color(ing.particle)?;
+                if ing.quantity < 1 {
+                    return Err(invalid(format!(
+                        "transformations[{i}] ingredient {j} ({}): quantity must be >= 1, got {}",
+                        ing.particle.to_hex(),
+                        ing.quantity
+                    )));
+                }
+                ingredients.push(Ingredient {
+                    color_index,
+                    quantity: ing.quantity,
+                });
+            }
+            transformations.push(Transformation {
+                result_index,
+                ingredients,
+            });
+        }
+
+        Ok(Config {
+            x_size,
+            y_size,
+            dt,
+            particle_radius,
+            interaction_radius_max,
+            force_scale,
+            palette,
+            initial_counts,
+            sources,
+            attraction,
+            transformations,
+        })
+    }
+}
+
+impl fmt::Display for Config {
+    /// Human-readable summary of a resolved config.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "grid:            {} x {}", self.x_size, self.y_size)?;
+        writeln!(f, "dt:              {}", self.dt)?;
+        writeln!(f, "particle radius: {}", self.particle_radius)?;
+        writeln!(f, "interaction max: {}", self.interaction_radius_max)?;
+        writeln!(f, "force scale:     {}", self.force_scale)?;
+
+        writeln!(f, "palette:")?;
+        for (i, &color) in self.palette.iter().enumerate() {
+            writeln!(
+                f,
+                "  [{}] {} x{}",
+                i, color.to_hex(), self.initial_counts[i]
+            )?;
+        }
+
+        if !self.sources.is_empty() {
+            writeln!(f, "sources:")?;
+            for s in &self.sources {
+                writeln!(
+                    f,
+                    "  {} @ ({}, {}) rate {}",
+                    self.palette[s.color_index].to_hex(),
+                    s.x,
+                    s.y,
+                    s.rate
+                )?;
+            }
+        }
+
+        let mut any_attraction = false;
+        for a in 0..self.palette.len() {
+            for b in a..self.palette.len() {
+                let v = self.attraction[a][b];
+                if v != 0.0 {
+                    if !any_attraction {
+                        writeln!(f, "attraction:")?;
+                        any_attraction = true;
+                    }
+                    writeln!(
+                        f,
+                        "  {} <-> {}: {}",
+                        self.palette[a].to_hex(),
+                        self.palette[b].to_hex(),
+                        v
+                    )?;
+                }
+            }
+        }
+
+        if !self.transformations.is_empty() {
+            writeln!(f, "transformations:")?;
+            for t in &self.transformations {
+                write!(f, "  ")?;
+                for (i, ing) in t.ingredients.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " + ")?;
+                    }
+                    write!(
+                        f,
+                        "{} x{}",
+                        self.palette[ing.color_index].to_hex(),
+                        ing.quantity
+                    )?;
+                }
+                writeln!(f, " -> {}", self.palette[t.result_index].to_hex())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn invalid(msg: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(msg.into())
+}
+
+fn required_positive_u32(key: &str, v: Option<u64>) -> Result<u32, ConfigError> {
+    let v = v.ok_or_else(|| invalid(format!("missing required key `{key}`")))?;
+    if v == 0 {
+        return Err(invalid(format!("`{key}` must be a positive integer, got {v}")));
+    }
+    u32::try_from(v).map_err(|_| invalid(format!("`{key}` is too large (must fit in u32)")))
+}
+
+fn positive_finite(key: &str, v: f32) -> Result<f32, ConfigError> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(invalid(format!(
+            "`{key}` must be a finite number > 0, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
+fn finite(key: &str, v: f32) -> Result<f32, ConfigError> {
+    if !v.is_finite() {
+        return Err(invalid(format!("`{key}` must be a finite number, got {v}")));
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_resolves() {
+        let cfg = Config::from_toml(include_str!("../example.toml"))
+            .expect("example.toml should parse and validate");
+
+        assert_eq!(cfg.x_size, 6144);
+        assert_eq!(cfg.y_size, 6144);
+        assert_eq!(cfg.dt, 0.1);
+        assert_eq!(cfg.particle_radius, 2.0);
+        assert_eq!(cfg.interaction_radius_max, 80.0);
+        assert_eq!(cfg.force_scale, 1.0);
+
+        let blue = Color::parse("#1908ab").unwrap();
+        let light = Color::parse("#458ee7").unwrap();
+        let green = Color::parse("#b0fb65").unwrap();
+        assert_eq!(cfg.palette, vec![blue, light, green]);
+        assert_eq!(cfg.initial_counts, vec![1000, 1000, 1000]);
+
+        assert_eq!(cfg.sources.len(), 1);
+        let s = &cfg.sources[0];
+        assert_eq!(s.color_index, cfg.color_index(green).unwrap());
+        assert_eq!(s.x, 3072.0);
+        assert_eq!(s.y, 3072.0);
+        assert_eq!(s.rate, 10.0);
+
+        let bi = cfg.color_index(blue).unwrap();
+        let li = cfg.color_index(light).unwrap();
+        let gi = cfg.color_index(green).unwrap();
+        assert_eq!(cfg.attraction[bi][gi], 0.98);
+        assert_eq!(cfg.attraction[gi][bi], 0.98);
+        assert_eq!(cfg.attraction[bi][li], -0.5);
+        assert_eq!(cfg.attraction[li][bi], -0.5);
+        assert_eq!(cfg.attraction[li][gi], 0.0);
+        assert_eq!(cfg.attraction[bi][bi], 0.0);
+
+        assert_eq!(cfg.transformations.len(), 1);
+        let t = &cfg.transformations[0];
+        assert_eq!(t.result_index, gi);
+        assert_eq!(t.ingredients.len(), 2);
+        assert_eq!(t.ingredients[0].color_index, bi);
+        assert_eq!(t.ingredients[0].quantity, 1);
+        assert_eq!(t.ingredients[1].color_index, li);
+        assert_eq!(t.ingredients[1].quantity, 2);
+    }
+
+    #[test]
+    fn minimal_config_applies_defaults() {
+        let toml = r##"
+x_size = 100
+y_size = 200
+
+[[particles]]
+color = "#ff0000"
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.x_size, 100);
+        assert_eq!(cfg.y_size, 200);
+        assert_eq!(cfg.dt, 0.1);
+        assert_eq!(cfg.particle_radius, 2.0);
+        assert_eq!(cfg.interaction_radius_max, 80.0);
+        assert_eq!(cfg.force_scale, 1.0);
+        assert_eq!(cfg.palette, vec![Color::parse("#ff0000").unwrap()]);
+        assert_eq!(cfg.initial_counts, vec![0]);
+        assert!(cfg.sources.is_empty());
+        assert!(cfg.transformations.is_empty());
+        assert_eq!(cfg.attraction, vec![vec![0.0]]);
+    }
+
+    #[test]
+    fn color_parse_roundtrip_and_case_insensitivity() {
+        let c = Color::parse("#aBcDeF").unwrap();
+        assert_eq!(c.to_hex(), "#abcdef");
+        assert_eq!(Color::parse(c.to_hex().as_str()).unwrap(), c);
+    }
+
+    #[test]
+    fn bad_hex_is_rejected() {
+        for bad in ["#zzzzzz", "ff0000", "#ff00", "#ff000", "#ff0000ff", "#ff000g", "ff0000#"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"{bad}\"\n"
+            );
+            assert!(
+                Config::from_toml(&toml).is_err(),
+                "should reject color {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attraction_out_of_range_is_rejected() {
+        for val in ["1.5", "-1.5", "2.0"] {
+            let toml = format!(
+                r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = {val}
+"##
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for attraction {val}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_color_references_are_rejected() {
+        // Source referencing an undefined color.
+        let source = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[sources]]
+particle = "#00ff00"
+x = 5.0
+y = 5.0
+rate = 1.0
+"##;
+        let err = Config::from_toml(source).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+
+        // Attraction referencing an undefined color.
+        let attraction = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = 0.5
+"##;
+        let err = Config::from_toml(attraction).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+
+        // Transformation result referencing an undefined color.
+        let transform = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+result = "#00ff00"
+
+[[particles-transformations.particles]]
+particle = "#ff0000"
+quantity = 1
+"##;
+        let err = Config::from_toml(transform).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+
+        // Ingredient referencing an undefined color.
+        let ingredient = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+result = "#ff0000"
+
+[[particles-transformations.particles]]
+particle = "#00ff00"
+quantity = 1
+"##;
+        let err = Config::from_toml(ingredient).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_rejected() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+bogus = 1
+
+[[particles]]
+color = "#ff0000"
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Parse(_)),
+            "expected a parse error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_particle_color_is_rejected() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#FF0000"
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("#ff0000"));
+    }
+
+    #[test]
+    fn reversed_attraction_pair_first_wins() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = 0.9
+
+[[particles-attraction]]
+particle_a = "#00ff00"
+particle_b = "#ff0000"
+attraction = -0.5
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let a = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+        let b = cfg.color_index(Color::parse("#00ff00").unwrap()).unwrap();
+        assert_eq!(cfg.attraction[a][b], 0.9);
+        assert_eq!(cfg.attraction[b][a], 0.9);
+    }
+
+    #[test]
+    fn transformation_with_zero_quantity_is_rejected() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+result = "#ff0000"
+
+[[particles-transformations.particles]]
+particle = "#ff0000"
+quantity = 0
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn missing_required_keys_are_rejected() {
+        let missing_size = "[[particles]]\ncolor = \"#ff0000\"\n";
+        let err = Config::from_toml(missing_size).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("x_size"));
+
+        let zero_size = "x_size = 0\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let err = Config::from_toml(zero_size).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn no_particles_is_rejected() {
+        let err = Config::from_toml("x_size = 10\ny_size = 10\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn negative_source_rate_is_rejected() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[sources]]
+particle = "#ff0000"
+x = 5.0
+y = 5.0
+rate = -1.0
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn self_pair_attraction_is_stored() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#ff0000"
+attraction = 0.7
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let a = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+        assert_eq!(cfg.attraction[a][a], 0.7);
+    }
+
+    #[test]
+    fn zero_attraction_first_wins() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = 0.0
+
+[[particles-attraction]]
+particle_a = "#00ff00"
+particle_b = "#ff0000"
+attraction = 0.9
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let a = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+        let b = cfg.color_index(Color::parse("#00ff00").unwrap()).unwrap();
+        // The first rule (0.0) wins even though the matrix value is zero.
+        assert_eq!(cfg.attraction[a][b], 0.0);
+        assert_eq!(cfg.attraction[b][a], 0.0);
+    }
+
+    #[test]
+    fn exact_duplicate_attraction_pair_first_wins() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = 0.9
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = -0.5
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let a = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+        let b = cfg.color_index(Color::parse("#00ff00").unwrap()).unwrap();
+        assert_eq!(cfg.attraction[a][b], 0.9);
+    }
+
+    #[test]
+    fn attraction_boundary_values_accepted() {
+        for val in ["1.0", "-1.0", "0.0"] {
+            let toml = format!(
+                r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = {val}
+"##
+            );
+            let cfg = Config::from_toml(&toml).unwrap();
+            let a = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+            let b = cfg.color_index(Color::parse("#00ff00").unwrap()).unwrap();
+            assert_eq!(cfg.attraction[a][b], val.parse::<f32>().unwrap());
+        }
+    }
+
+    #[test]
+    fn oversized_grid_is_rejected() {
+        let toml = "x_size = 4294967296\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn non_finite_values_rejected_via_direct_construction() {
+        // The `toml` crate rejects non-finite literals at parse time, so the
+        // finiteness checks are only exercisable by building RawConfig
+        // directly (resolve is private, but tests live in the same module).
+        let color = Color::parse("#ff0000").unwrap();
+        let base = RawConfig {
+            x_size: Some(10),
+            y_size: Some(10),
+            dt: 0.1,
+            particle_radius: 2.0,
+            interaction_radius_max: 80.0,
+            force_scale: 1.0,
+            particles: vec![RawParticle { color, count: 1 }],
+            sources: vec![],
+            particles_attraction: vec![],
+            particles_transformations: vec![],
+        };
+
+        let err = Config::resolve(RawConfig { dt: f32::NAN, ..base.clone() }).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("dt"));
+
+        let err = Config::resolve(RawConfig {
+            sources: vec![RawSource {
+                particle: color,
+                x: f32::NAN,
+                y: 0.0,
+                rate: 1.0,
+            }],
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("position"));
+
+        let err = Config::resolve(RawConfig {
+            sources: vec![RawSource {
+                particle: color,
+                x: 0.0,
+                y: 0.0,
+                rate: f32::INFINITY,
+            }],
+            ..base
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("rate"));
+    }
+
+    #[test]
+    fn huge_transformation_quantity_is_accepted() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+result = "#ff0000"
+
+[[particles-transformations.particles]]
+particle = "#ff0000"
+quantity = 4294967295
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].ingredients[0].quantity, u32::MAX);
+    }
+
+    #[test]
+    fn color_u32_accessors_roundtrip() {
+        let c = Color::parse("#abcdef").unwrap();
+        assert_eq!(c.to_u32(), 0x00ab_cdef);
+        assert_eq!(Color::from_u32(0x00ab_cdef).to_hex(), "#abcdef");
+        // The top byte is masked off so the 0xRRGGBB invariant holds.
+        assert_eq!(Color::from_u32(0xffab_cdef).to_u32(), 0x00ab_cdef);
+    }
+}
