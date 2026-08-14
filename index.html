@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>particle-sim · wasm demo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0d0d14; color: #d8d8e0;
+               font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  body { display: flex; flex-direction: column; }
+  #topbar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center;
+            padding: 8px 12px; border-bottom: 1px solid #2a2a3a; background: #13131c; }
+  #topbar label { display: flex; align-items: center; gap: 6px; }
+  select, input[type=number], button {
+    background: #1c1c2a; color: #d8d8e0; border: 1px solid #3a3a52; border-radius: 4px;
+    padding: 3px 8px; font: inherit; }
+  button:hover { background: #26263a; }
+  button:disabled { opacity: .5; }
+  input[type=range] { width: 110px; }
+  #stats { margin-left: auto; color: #9a9ab0; white-space: pre; }
+  #wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  canvas { flex: 1; width: 100%; display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  #status { padding: 4px 12px; border-top: 1px solid #2a2a3a; color: #b8b8cc; min-height: 1.4em; }
+  #legend { display: flex; gap: 12px; padding: 4px 12px; flex-wrap: wrap; }
+  .swatch { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 10px; height: 10px; border-radius: 2px; }
+  kbd { background: #1c1c2a; border: 1px solid #3a3a52; border-radius: 3px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <label>config
+    <select id="cfg">
+      <option value="small">small demo (sources + transforms)</option>
+      <option value="example" selected>example.toml (6144²)</option>
+      <option value="perf">perf.toml (100k particles)</option>
+    </select>
+  </label>
+  <label>seed <input id="seed" type="number" value="1" min="0" max="4294967295"></label>
+  <button id="restart">Restart</button>
+  <button id="pause">Pause</button>
+  <label>speed <input id="speed" type="range" min="0.1" max="20" step="0.1" value="1"></label>
+  <button id="det">Determinism check</button>
+  <button id="fit">Fit view</button>
+  <span id="stats"></span>
+</div>
+<div id="wrap">
+  <canvas id="sim"></canvas>
+  <div id="legend"></div>
+  <div id="status">loading wasm…</div>
+</div>
+
+<script type="module">
+import init, { new_sim, tick, particle_count, snapshot, grid, palette,
+               run_deterministic_check } from './wasm_demo.js';
+
+// ---------------------------------------------------------------------------
+// Configs (embedded so the page is self-contained; same files as the repo)
+// ---------------------------------------------------------------------------
+const CONFIGS = {
+  small: `x_size = 600
+y_size = 400
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 60.0
+
+[[particles]]
+color = "#b0fb65"
+count = 400
+
+[[particles]]
+color = "#458ee7"
+count = 400
+
+[[particles]]
+color = "#ff2d95"
+count = 0
+
+[[sources]]
+particle = "#ff2d95"
+x = 300.0
+y = 200.0
+rate = 6.0
+
+[[particles-attraction]]
+particle_a = "#b0fb65"
+particle_b = "#458ee7"
+attraction = 0.7
+
+[[particles-attraction]]
+particle_a = "#b0fb65"
+particle_b = "#ff2d95"
+attraction = -0.35
+
+[[particles-transformations]]
+result = "#ff2d95"
+
+[[particles-transformations.particles]]
+particle = "#b0fb65"
+quantity = 1
+
+[[particles-transformations.particles]]
+particle = "#458ee7"
+quantity = 1
+`,
+
+  example: `x_size = 6144
+y_size = 6144
+
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 80.0
+force_scale = 1.0
+
+[[particles]]
+color = "#1908ab"
+count = 1000
+
+[[particles]]
+color = "#458ee7"
+count = 1000
+
+[[particles]]
+color = "#b0fb65"
+count = 1000
+
+# Point emitter: particles spawn at exactly this point with zero velocity, so
+# collisions pile them into a line radiating from the source. Keep the rate
+# modest and the position off the exact center to keep it unobtrusive.
+[[sources]]
+particle = "#b0fb65"
+x = 3072.0
+y = 1536.0
+rate = 2.0
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#b0fb65"
+attraction = 0.98
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#458ee7"
+attraction = -0.5
+
+[[particles-transformations]]
+result = "#b0fb65"
+
+[[particles-transformations.particles]]
+particle = "#1908ab"
+quantity = 1
+
+[[particles-transformations.particles]]
+particle = "#458ee7"
+quantity = 2
+`,
+
+  perf: `x_size = 6144
+y_size = 6144
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 80.0
+force_scale = 1.0
+
+[[particles]]
+color = "#1908ab"
+count = 40000
+
+[[particles]]
+color = "#458ee7"
+count = 40000
+
+[[particles]]
+color = "#b0fb65"
+count = 20000
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#b0fb65"
+attraction = 0.98
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#458ee7"
+attraction = -0.5
+
+[[particles-attraction]]
+particle_a = "#458ee7"
+particle_b = "#b0fb65"
+attraction = 0.3
+`,
+};
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('sim');
+const ctx = canvas.getContext('2d');
+const $ = (id) => document.getElementById(id);
+
+const sim = { gx: 0, gy: 0, radius: 2, dt: 0.1 };   // dt: all configs use 0.1
+let colors = [];
+let cam = { cx: 0, cy: 0, zoom: 1 };
+let paused = false, dragging = false, lastX = 0, lastY = 0;
+let totalTicks = 0;
+let speed = 1;
+let seedValue = 1;
+
+const DET_TICKS = 60; // sim steps for the determinism check
+
+function resize() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  canvas.style.height = rect.height + 'px';
+}
+window.addEventListener('resize', resize);
+
+const W = () => canvas.clientWidth, H = () => canvas.clientHeight;
+
+function fit() {
+  if (!sim.gx) return;
+  cam.zoom = Math.min(W() / sim.gx, H() / sim.gy) * 0.9;
+  cam.cx = sim.gx / 2;
+  cam.cy = sim.gy / 2;
+}
+
+function status(msg) { $('status').textContent = msg; }
+
+function startSim() {
+  const text = CONFIGS[$('cfg').value];
+  seedValue = Number($('seed').value) >>> 0;
+  try {
+    new_sim(text, seedValue);
+    const g = grid();
+    sim.gx = g[0]; sim.gy = g[1]; sim.radius = g[2];
+    colors = Array.from(palette())
+      .map(c => `rgb(${(c >> 16) & 255},${(c >> 8) & 255},${c & 255})`);
+    totalTicks = 0;
+    fit();
+    drawLegend();
+    status(`ok — ${sim.gx}×${sim.gy} grid, ${colors.length} colors, seed ${seedValue}`);
+  } catch (e) {
+    status('config error: ' + e);
+  }
+}
+
+function drawLegend() {
+  $('legend').innerHTML = colors
+    .map((c, i) => `<span class="swatch"><span class="dot" style="background:${c}"></span>${i}</span>`)
+    .join('');
+}
+
+// ---------------------------------------------------------------------------
+// Camera (drag = pan, wheel = zoom around cursor)
+// ---------------------------------------------------------------------------
+function toWorld(sx, sy) {
+  return { x: (sx - W() / 2) / cam.zoom + cam.cx,
+           y: (sy - H() / 2) / cam.zoom + cam.cy };
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.classList.add('dragging');
+});
+window.addEventListener('mouseup', () => {
+  dragging = false; canvas.classList.remove('dragging');
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  cam.cx -= (e.clientX - lastX) / cam.zoom;   // grab: content follows cursor
+  cam.cy -= (e.clientY - lastY) / cam.zoom;
+  lastX = e.clientX; lastY = e.clientY;
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = Math.pow(1.0015, -e.deltaY);
+  const w = toWorld(e.clientX, e.clientY);
+  cam.zoom = Math.min(Math.max(cam.zoom * factor, 0.02), 40000);
+  // keep the world point under the cursor fixed
+  cam.cx = w.x - (e.clientX - W() / 2) / cam.zoom;
+  cam.cy = w.y - (e.clientY - H() / 2) / cam.zoom;
+}, { passive: false });
+
+// ---------------------------------------------------------------------------
+// Keyboard (mirrors the native app)
+// ---------------------------------------------------------------------------
+window.addEventListener('keydown', (e) => {
+  if (e.key === ' ') { e.preventDefault(); paused = !paused; updatePauseBtn(); }
+  else if (e.key === '=' || e.key === '+') { speed = Math.min(speed * 2, 20); syncSpeed(); }
+  else if (e.key === '-') { speed = Math.max(speed / 2, 0.1); syncSpeed(); }
+  else if (e.key === 'r' || e.key === 'R') startSim();
+  else if (e.key === 'f' || e.key === 'F') fit();
+});
+
+function syncSpeed() { $('speed').value = String(speed); }
+function updatePauseBtn() { $('pause').textContent = paused ? 'Resume' : 'Pause'; }
+
+$('cfg').addEventListener('change', startSim);
+$('seed').addEventListener('change', () => { seedValue = Number($('seed').value) >>> 0; });
+$('restart').addEventListener('click', startSim);
+$('pause').addEventListener('click', () => { paused = !paused; updatePauseBtn(); });
+$('speed').addEventListener('input', () => { speed = Number($('speed').value); });
+$('fit').addEventListener('click', fit);
+$('det').addEventListener('click', async () => {
+  $('det').disabled = true;
+  status('determinism check: running two sims for ' + DET_TICKS + ' ticks…');
+  await new Promise((r) => setTimeout(r, 30)); // let the status paint
+  const ok = run_deterministic_check(CONFIGS[$('cfg').value], seedValue, DET_TICKS);
+  status(ok
+    ? 'determinism: two same-seed runs are identical ✓'
+    : 'determinism: MISMATCH ✗ (should never happen)');
+  $('det').disabled = false;
+});
+
+// ---------------------------------------------------------------------------
+// Main loop: ticks follow wall-clock speed, render every frame
+// ---------------------------------------------------------------------------
+const MAX_TICKS_PER_FRAME = 1000;
+let last = performance.now();
+let simRate = 0, fps = 0;
+
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.25);
+  last = now;
+  let ticks = 0;
+  if (!paused && sim.gx > 0) {
+    ticks = Math.min(Math.floor(speed * dt / sim.dt), MAX_TICKS_PER_FRAME);
+    if (ticks > 0) { tick(ticks); totalTicks += ticks; }
+  }
+  simRate = simRate * 0.9 + (dt > 0 ? ticks / dt : 0) * 0.1;
+  fps = fps * 0.9 + (dt > 0 ? 1 / dt : 0) * 0.1;
+
+  draw(ticks);
+  $('stats').textContent =
+    `ticks ${totalTicks}  particles ${particle_count()}  sim ${simRate.toFixed(1)} t/s  fps ${fps.toFixed(0)}`;
+  requestAnimationFrame(frame);
+}
+
+function draw(ticksThisFrame) {
+  ctx.fillStyle = '#0d0d14';
+  ctx.fillRect(0, 0, W(), H());
+  if (!sim.gx || colors.length === 0) return;
+  const data = snapshot();
+  const n = data.length / 3;
+  const r = Math.max(sim.radius * cam.zoom, 0.6);
+  const m = r + 2;
+  const hw = W() / 2, hh = H() / 2;
+  for (let i = 0; i < n; i++) {
+    const sx = (data[i * 3] - cam.cx) * cam.zoom + hw;
+    const sy = (data[i * 3 + 1] - cam.cy) * cam.zoom + hh;
+    if (sx < -m || sy < -m || sx > W() + m || sy > H() + m) continue;
+    ctx.fillStyle = colors[data[i * 3 + 2]];
+    ctx.fillRect(sx - r, sy - r, 2 * r, 2 * r);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+await init();
+resize();
+startSim();
+requestAnimationFrame(frame);
+status('ready — drag to pan, wheel to zoom, Space pause, +/- speed, R restart, F fit');
+</script>
+</body>
+</html>

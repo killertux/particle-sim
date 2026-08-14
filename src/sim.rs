@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::rng::Rng;
 
 /// One particle: position, velocity, color, and a stable id.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Particle {
     pub id: u64,
     pub color_index: u32,
@@ -34,6 +34,12 @@ pub struct Sim {
     source_acc: Vec<f32>,
     tick: u64,
     next_id: u64,
+    /// Reused per-tick force accumulator (M5: no fresh `Vec` per tick).
+    force_acc: Vec<(f32, f32)>,
+    /// Reused collision-pair buffer (M5: no fresh `Vec` per tick).
+    collide_pairs: Vec<(usize, usize)>,
+    /// Reused flat spatial hash for the force and collide steps.
+    hash: SpatialHash,
 }
 
 impl Sim {
@@ -65,6 +71,9 @@ impl Sim {
             source_acc,
             tick: 0,
             next_id,
+            force_acc: Vec::new(),
+            collide_pairs: Vec::new(),
+            hash: SpatialHash::default(),
         }
     }
 
@@ -88,6 +97,26 @@ impl Sim {
     /// Current particles, in stable id order.
     pub fn particles(&self) -> &[Particle] {
         &self.particles
+    }
+
+    /// Grid width in world units.
+    pub fn x_size(&self) -> u32 {
+        self.cfg.x_size
+    }
+
+    /// Grid height in world units.
+    pub fn y_size(&self) -> u32 {
+        self.cfg.y_size
+    }
+
+    /// Particle radius (rendering + "touching" distance).
+    pub fn particle_radius(&self) -> f32 {
+        self.cfg.particle_radius
+    }
+
+    /// The palette (color per `color_index`), in config order.
+    pub fn palette(&self) -> &[crate::config::Color] {
+        &self.cfg.palette
     }
 
     /// Tick step 1 — emit: advance each source's accumulator and spawn
@@ -130,18 +159,24 @@ impl Sim {
         let attraction = &self.cfg.attraction;
         let cell = self.cell_size();
 
-        let mut acc = vec![(0.0f32, 0.0f32); n];
-        let hash = SpatialHash::build(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
-        hash.for_each_pair(&self.particles, |i, j| {
-            let dx = wrap_delta(self.particles[j].x - self.particles[i].x, x_size);
-            let dy = wrap_delta(self.particles[j].y - self.particles[i].y, y_size);
+        // Reused buffers (M5): zero the accumulator and rebuild the hash in
+        // place instead of allocating a fresh `Vec` every tick.
+        self.force_acc.resize(n, (0.0, 0.0));
+        self.force_acc.fill((0.0, 0.0));
+        self.hash
+            .rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
+        let particles = &self.particles;
+        let acc = &mut self.force_acc;
+        self.hash.for_each_pair(particles, |i, j| {
+            let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
+            let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
             let d2 = dx * dx + dy * dy;
             if d2 == 0.0 {
                 return; // coincident particles: no direction, no force
             }
             let d = d2.sqrt();
-            let a = attraction[self.particles[i].color_index as usize]
-                [self.particles[j].color_index as usize];
+            let a =
+                attraction[particles[i].color_index as usize][particles[j].color_index as usize];
             let m = force_magnitude(a, d, rmax, force_scale);
             if m == 0.0 {
                 return;
@@ -186,12 +221,15 @@ impl Sim {
         let y_size = self.cfg.y_size as f32;
         let cell = self.cell_size();
 
-        // Collect touching pairs first (the hash borrows positions immutably).
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        // Collect touching pairs first (the hash borrows positions immutably);
+        // the pair buffer is reused across ticks (M5).
+        self.collide_pairs.clear();
         {
             let particles = &self.particles;
-            let hash = SpatialHash::build(particles, self.cfg.x_size, self.cfg.y_size, cell);
-            hash.for_each_pair(particles, |i, j| {
+            let pairs = &mut self.collide_pairs;
+            self.hash
+                .rebuild(particles, self.cfg.x_size, self.cfg.y_size, cell);
+            self.hash.for_each_pair(particles, |i, j| {
                 let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
                 let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
                 if dx * dx + dy * dy <= touch * touch {
@@ -200,7 +238,7 @@ impl Sim {
             });
         }
 
-        for (i, j) in pairs {
+        for &(i, j) in &self.collide_pairs {
             let dx = wrap_delta(self.particles[j].x - self.particles[i].x, x_size);
             let dy = wrap_delta(self.particles[j].y - self.particles[i].y, y_size);
             let d2 = dx * dx + dy * dy;
@@ -330,8 +368,13 @@ pub(crate) fn wrap_pos(v: f32, size: f32) -> f32 {
 }
 
 /// Shortest signed toroidal delta in `(-size/2, size/2]`.
+///
+/// `dx` must be the difference of two positions in `[0, size)`, so it lies in
+/// `(-size, size)`; `rem_euclid` then reduces to one conditional add, which is
+/// bit-identical to the general form and avoids an f32 division in the hot
+/// loop (M5).
 pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
-    let d = dx.rem_euclid(size);
+    let d = if dx < 0.0 { dx + size } else { dx };
     if d > size * 0.5 { d - size } else { d }
 }
 
@@ -367,29 +410,85 @@ pub(crate) fn touch_distance(particle_radius: f32) -> f32 {
 
 /// Uniform spatial hash over the toroidal grid. Cell size covers the largest
 /// force cutoff, so every interacting pair shares a 3×3 cell block.
+///
+/// M5 layout: a flat counting-sort structure (`counts` + prefix-summed
+/// `offsets` + `indices`) instead of `Vec<Vec<u32>>`, and the buffers are
+/// reused across rebuilds, so a tick's force + collide steps allocate nothing
+/// after warm-up. Per-cell index lists are filled by scanning particles in
+/// index order, so each cell's list stays ascending — the pair iteration
+/// order (and therefore floating-point accumulation order) is identical to
+/// the old nested-Vec layout.
+#[derive(Default)]
 struct SpatialHash {
+    /// Number of cells along each axis.
     nx: u32,
     ny: u32,
+    /// Side length of one cell.
     cell_size: f32,
-    cells: Vec<Vec<u32>>,
+    /// Particles per cell; reused as per-cell insertion cursors during the
+    /// fill pass (always re-zeroed at the start of [`SpatialHash::rebuild`]).
+    counts: Vec<u32>,
+    /// Prefix sums: cell `c`'s index list is
+    /// `indices[offsets[c]..offsets[c + 1]]`.
+    offsets: Vec<u32>,
+    /// Particles grouped by cell, in particle-index order; length == particle
+    /// count at the last rebuild.
+    indices: Vec<u32>,
+    /// Per-particle flat cell index from the count pass, reused by the fill
+    /// pass (avoids recomputing the cell twice per particle per rebuild).
+    cells: Vec<u32>,
 }
 
 impl SpatialHash {
-    fn build(particles: &[Particle], x_size: u32, y_size: u32, cell_size: f32) -> Self {
+    /// Rebuild the hash from the current particle set, reusing buffers:
+    /// `counts`/`offsets`/`indices` are resized only when the grid or cell
+    /// size changes.
+    fn rebuild(&mut self, particles: &[Particle], x_size: u32, y_size: u32, cell_size: f32) {
         let nx = ((x_size as f32 / cell_size).ceil() as u32).max(1);
         let ny = ((y_size as f32 / cell_size).ceil() as u32).max(1);
-        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); (nx * ny) as usize];
+        let n_cells = (nx * ny) as usize;
+        if self.nx != nx || self.ny != ny {
+            self.nx = nx;
+            self.ny = ny;
+            self.cell_size = cell_size;
+            self.counts = vec![0; n_cells];
+            self.offsets = vec![0; n_cells + 1];
+        } else {
+            self.counts.fill(0);
+        }
+        self.indices.resize(particles.len(), 0);
+        self.cells.resize(particles.len(), 0);
+
+        // Pass 1: count particles per cell, remembering each particle's cell.
         for (i, p) in particles.iter().enumerate() {
-            let cx = ((p.x / cell_size) as usize).min(nx as usize - 1);
-            let cy = ((p.y / cell_size) as usize).min(ny as usize - 1);
-            cells[cy * nx as usize + cx].push(i as u32);
+            let c = self.cell_index_of(p);
+            self.cells[i] = c as u32;
+            self.counts[c] += 1;
         }
-        SpatialHash {
-            nx,
-            ny,
-            cell_size,
-            cells,
+        // Pass 2: prefix sums → each cell's start offset.
+        let mut acc = 0u32;
+        for c in 0..n_cells {
+            self.offsets[c] = acc;
+            acc += self.counts[c];
         }
+        self.offsets[n_cells] = acc;
+        // Pass 3: place indices in ascending particle order within each cell,
+        // reusing `counts` as per-cell insertion cursors.
+        self.counts[..n_cells].copy_from_slice(&self.offsets[..n_cells]);
+        for (i, &c) in self.cells.iter().enumerate() {
+            let pos = self.counts[c as usize] as usize;
+            self.indices[pos] = i as u32;
+            self.counts[c as usize] += 1;
+        }
+    }
+
+    /// Build a fresh hash; used by tests (the sim reuses one instance via
+    /// [`SpatialHash::rebuild`]).
+    #[cfg(test)]
+    fn build(particles: &[Particle], x_size: u32, y_size: u32, cell_size: f32) -> Self {
+        let mut hash = SpatialHash::default();
+        hash.rebuild(particles, x_size, y_size, cell_size);
+        hash
     }
 
     /// Cell of a particle, from its position.
@@ -397,6 +496,12 @@ impl SpatialHash {
         let cx = ((p.x / self.cell_size) as usize).min(self.nx as usize - 1);
         let cy = ((p.y / self.cell_size) as usize).min(self.ny as usize - 1);
         (cx, cy)
+    }
+
+    /// Flat cell index of a particle's position.
+    fn cell_index_of(&self, p: &Particle) -> usize {
+        let (cx, cy) = self.cell_of(p);
+        cy * self.nx as usize + cx
     }
 
     /// Iterate every unordered pair `(i, j)` with `j > i` exactly once.
@@ -420,9 +525,11 @@ impl SpatialHash {
                 for dx in -1i64..=1 {
                     let ncx = (cx as i64 + dx).rem_euclid(nx as i64) as usize;
                     let ncy = (cy as i64 + dy).rem_euclid(ny as i64) as usize;
-                    for &j in &self.cells[ncy * nx + ncx] {
-                        if j as usize > i {
-                            f(i, j as usize);
+                    let cell = ncy * nx + ncx;
+                    for k in self.offsets[cell] as usize..self.offsets[cell + 1] as usize {
+                        let j = self.indices[k] as usize;
+                        if j > i {
+                            f(i, j);
                         }
                     }
                 }
@@ -1052,5 +1159,101 @@ mod tests {
         assert_eq!(sim.particles.len(), 1);
         assert_eq!(sim.particles[0].color_index, 2);
         assert_eq!(sim.particles[0].x, 10.0);
+    }
+
+    // --- M5: spatial-hash reuse & benchmark ---------------------------------
+
+    #[test]
+    fn spatial_hash_rebuild_matches_fresh_build() {
+        // The same particles through `build` (fresh) and `rebuild` (reused
+        // buffer, twice — the no-resize reuse path) must yield identical pair
+        // lists: the M5 optimization must not change pair iteration order.
+        let particles: Vec<Particle> = (0..12)
+            .map(|i| Particle {
+                id: i,
+                color_index: 0,
+                x: 10.0 + (i % 3) as f32 * 33.0,
+                y: 10.0 + (i / 3) as f32 * 33.0,
+                vx: 0.0,
+                vy: 0.0,
+            })
+            .collect();
+        let fresh = SpatialHash::build(&particles, 100, 100, 40.0);
+        let mut reused = SpatialHash::default();
+        reused.rebuild(&particles, 100, 100, 40.0);
+        reused.rebuild(&particles, 100, 100, 40.0);
+
+        let pairs_of = |h: &SpatialHash| {
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            h.for_each_pair(&particles, |i, j| pairs.push((i, j)));
+            pairs
+        };
+        assert_eq!(pairs_of(&fresh), pairs_of(&reused));
+    }
+
+    #[test]
+    fn spatial_hash_reuse_survives_resizes() {
+        // Rebuilding across different particle counts and grid sizes (buffer
+        // grow/shrink paths, including the nx < 3 O(n²) fallback) and back
+        // again must match a fresh build every time.
+        let make = |n: usize, scale: f32| -> Vec<Particle> {
+            (0..n)
+                .map(|i| Particle {
+                    id: i as u64,
+                    color_index: 0,
+                    x: 1.0 + (i as f32 % 5.0) * scale,
+                    y: 1.0 + (i as f32 / 5.0) * scale,
+                    vx: 0.0,
+                    vy: 0.0,
+                })
+                .collect()
+        };
+        let mut reused = SpatialHash::default();
+        let mut check = |particles: &[Particle], grid: u32, cell: f32| {
+            reused.rebuild(particles, grid, grid, cell);
+            let fresh = SpatialHash::build(particles, grid, grid, cell);
+            let mut a: Vec<(usize, usize)> = Vec::new();
+            let mut b: Vec<(usize, usize)> = Vec::new();
+            reused.for_each_pair(particles, |i, j| a.push((i, j)));
+            fresh.for_each_pair(particles, |i, j| b.push((i, j)));
+            assert_eq!(a, b, "pairs diverged after buffer reuse");
+        };
+        let big = make(10, 20.0); // 5×5 cells
+        check(&big, 200, 40.0);
+        let tiny = make(6, 1.0); // 1×1 cell → O(n²) fallback
+        check(&tiny, 10, 40.0);
+        check(&big, 200, 40.0); // grow back up
+        let seam = make(6, 5.0); // 3×3 cells, seam-straddling
+        check(&seam, 100, 40.0);
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with cargo test --release -- --ignored bench_ticks_per_second"]
+    fn bench_ticks_per_second() {
+        // The 100k-particle perf config (mirrors perf.toml; duplicated here so
+        // the benchmark never depends on the working directory).
+        let cfg = test_config(
+            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+             [[particles]]\ncolor = \"#1908ab\"\ncount = 40000\n\n\
+             [[particles]]\ncolor = \"#458ee7\"\ncount = 40000\n\n\
+             [[particles]]\ncolor = \"#b0fb65\"\ncount = 20000\n\n\
+             [[particles-attraction]]\nparticle_a = \"#1908ab\"\nparticle_b = \"#b0fb65\"\nattraction = 0.98\n\n\
+             [[particles-attraction]]\nparticle_a = \"#1908ab\"\nparticle_b = \"#458ee7\"\nattraction = -0.5\n\n\
+             [[particles-attraction]]\nparticle_a = \"#458ee7\"\nparticle_b = \"#b0fb65\"\nattraction = 0.3\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        assert_eq!(sim.particles.len(), 100_000);
+        let ticks = 60u64;
+        let start = std::time::Instant::now();
+        for _ in 0..ticks {
+            sim.tick();
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        println!(
+            "{ticks} ticks in {elapsed:.3} s = {:.2} ms/tick = {:.1} ticks/sec ({} particles)",
+            elapsed / ticks as f64 * 1e3,
+            ticks as f64 / elapsed,
+            sim.particles.len()
+        );
     }
 }

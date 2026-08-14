@@ -22,7 +22,7 @@ complies with the requirements.
 | Rendering | `macroquad`. | Simple window/input/draw API and supports a `wasm` target (nice-to-have). |
 | PRNG | `rand` + `rand_chacha` (`ChaCha8Rng`), seeded from the u64 seed. | Deterministic and reproducible across runs/versions. |
 | Color | `u32` RGB (`0xRRGGBB`); hex parsed once to a palette index. | Compact and fast; matches the recording format. |
-| Neighbor lookup | Hand-rolled uniform spatial-hash grid, rebuilt every tick, cell size = `interaction_radius_max`. | Covers the largest possible per-pair cutoff; avoids O(n²). |
+| Neighbor lookup | Hand-rolled uniform spatial-hash grid, rebuilt every tick, cell size = `interaction_radius_max`. | Covers the largest possible per-pair cutoff; avoids O(n²). M5: flat counting-sort layout (`counts`/`offsets`/`indices`) reused across ticks — the hot path allocates nothing per tick. |
 | Determinism | Particles stored in a `Vec` and iterated by stable id; no `HashMap` iteration order or wall-clock used for anything that affects state. | Required for seed reproducibility. |
 | Headless vs interactive | One shared `tick()` function. Headless just runs it N times and records; interactive runs it on a timer. | Guarantees identical results in both modes. |
 
@@ -143,6 +143,22 @@ added alongside each milestone's logic.
 - Walk the full acceptance checklist in `REQUIREMENTS.md` §9.
 - **Verify**: `cargo build --release`; run at the target particle count at real time;
   every acceptance item checked.
+- **Done (2025):** `perf.toml` (100k particles) added; measured 6.3 → 10.1 ticks/sec
+  (1.6×). Hot path now allocates nothing per tick: reused force-accumulator and
+  collision-pair buffers, and a flat counting-sort spatial hash (`counts`/`offsets`/
+  `indices`, reused across ticks) replacing `Vec<Vec<u32>>` — pair order, and therefore
+  every float result, bit-for-bit identical to M4 (pinned by a pre-change golden
+  recording + `cmp`). Branch-form `wrap_delta` (no f32 division, bit-identical) and a
+  per-particle cell cache in the hash rebuild were added to actually reach the
+  real-time target. `[profile.release]` now sets `lto = "thin"`, `codegen-units = 1`.
+  New tests: hash-reuse equivalence/resize tests + an `#[ignore]`d
+  `bench_ticks_per_second`. All §9 acceptance items checked. wasm: the core lib
+  compiles for `wasm32-unknown-unknown` via a target-scoped getrandom `wasm_js`
+  override (`[target.wasm32-unknown-unknown.dependencies]` in `Cargo.toml`);
+  `examples/wasm_demo.rs` + `index.html` deliver a canvas browser demo of the
+  core (verified in Node: wasm output is bit-for-bit identical to native). The
+  macroquad-in-browser app remains a follow-up. See
+  `plans/m5-performance-compliance.md`.
 
 ## 5. Conventions
 

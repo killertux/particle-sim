@@ -1,0 +1,37 @@
+# Performance benchmark config (M5): 100k particles, no sources or
+# transformations, so the particle count stays stable and the force + collide
+# hot path is exercised. See plans/m5-performance-compliance.md.
+
+x_size = 6144
+y_size = 6144
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 80.0
+force_scale = 1.0
+
+[[particles]]
+color = "#1908ab"
+count = 40000
+
+[[particles]]
+color = "#458ee7"
+count = 40000
+
+[[particles]]
+color = "#b0fb65"
+count = 20000
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#b0fb65"
+attraction = 0.98
+
+[[particles-attraction]]
+particle_a = "#1908ab"
+particle_b = "#458ee7"
+attraction = -0.5
+
+[[particles-attraction]]
+particle_a = "#458ee7"
+particle_b = "#b0fb65"
+attraction = 0.3
