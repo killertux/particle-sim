@@ -6,7 +6,11 @@ x_size = 800
 y_size = 800
 dt = 0.1
 particle_radius = 6.0
-interaction_radius_max = 12.0
+min_radius = 1.0
+max_radius = 12.0
+repel = 0.0
+friction = 0.0
+initial_speed = 0.0
 force_scale = 1.0
 
 [[particles]]

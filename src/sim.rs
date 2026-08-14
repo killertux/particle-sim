@@ -2,17 +2,19 @@
 //!
 //! Implements the fixed tick order (see ARCHITECTURE.md §5): emit, forces,
 //! integrate, wrap, collide, transform. Particles live in a `Vec` in stable id
-//! order; the only randomness is the seeded [`Rng`] used for initial placement,
-//! so a given config + seed reproduces byte-identical states. The module is
-//! renderer- and I/O-free so the recording and rendering front-ends reuse it as-is.
+//! order; the only randomness is the seeded [`Rng`], drawn in `Sim::new` for
+//! initial placement (position + velocity) and retained on the sim so `emit`
+//! can give spawned particles a random velocity too. A given config + seed
+//! therefore reproduces byte-identical states. The module is renderer- and
+//! I/O-free so the recording and rendering front-ends reuse it as-is.
 //!
 //! The force step and collision detection are parallelized with rayon by
 //! splitting the outer index range into `cfg.workers` contiguous chunks, each
 //! writing a disjoint buffer, then combining the chunk buffers in fixed chunk
-//! order (forces: serial fold; collision: serial resolution; see plan.md §2).
-//! The parallel and serial executions of the same chunks are bit-identical, so
-//! the result never depends on rayon's pool size or scheduling — only on
-//! `workers`.
+//! order (forces: serial fold; collision: serial resolution; see
+//! ARCHITECTURE.md §5/§7). The parallel and serial executions of the same
+//! chunks are bit-identical, so the result never depends on rayon's pool size
+//! or scheduling — only on `workers`.
 
 use crate::config::Config;
 use crate::rng::Rng;
@@ -32,14 +34,19 @@ pub struct Particle {
 /// The simulation world. Positions always satisfy `0 <= x < x_size`,
 /// `0 <= y < y_size` (see [`wrap_pos`]).
 ///
-/// No PRNG is retained after construction: initial placement in [`Sim::new`]
-/// is the only source of randomness in the system.
+/// The seeded [`Rng`] is retained on the sim so that [`Sim::emit`] can give
+/// source-spawned particles the same random velocity as the initial placement.
+/// It is only ever advanced deterministically (seeded, fixed draw order), so
+/// reproducibility is unaffected.
 pub struct Sim {
     cfg: Config,
     /// Stable order == id order (ids only ever increase).
     particles: Vec<Particle>,
     /// Emission accumulators, parallel to `cfg.sources`.
     source_acc: Vec<f32>,
+    /// Seeded PRNG, advanced by `Sim::new` (placement) and `emit` (spawned
+    /// particles' random velocity). Not used anywhere else.
+    rng: Rng,
     tick: u64,
     next_id: u64,
     /// Reused per-tick force accumulators, one per worker chunk (no fresh
@@ -48,26 +55,23 @@ pub struct Sim {
     /// Reused collision-pair buffers, one per worker chunk (no fresh `Vec` per
     /// tick). Detection fills each chunk's buffer with the touching pairs whose
     /// smaller index lies in that chunk; resolution then iterates the buffers
-    /// in chunk order (plan.md §5).
+    /// in chunk order (ARCHITECTURE.md §5).
     collide_pair_bufs: Vec<Vec<(usize, usize)>>,
-    /// Per-color-pair force cutoffs (`interaction_radius_max * |attraction|`),
-    /// flat row-major over the square attraction matrix. Precomputed once in
-    /// `Sim::new` so the hot force loop never re-multiplies, and the pair body
-    /// can skip the `sqrt` entirely for guaranteed-zero pairs.
-    force_cutoff: Vec<f32>,
     /// Reused flat spatial hash for the force step (cell size =
     /// interaction-radius-sized, via [`Sim::cell_size`]).
     hash: SpatialHash,
     /// Reused collision-sized spatial hash (cell size = touch distance, capped
     /// via [`Sim::collide_cell_size`]). Separate from `hash` so a tick never
-    /// reallocates either grid when the two cell sizes differ (plan.md §4).
+    /// reallocates either grid when the two cell sizes differ (ARCHITECTURE.md §6).
     collide_hash: SpatialHash,
 }
 
 impl Sim {
     /// Create a simulation from a config (normally produced by
     /// [`Config::from_toml`]/[`Config::load`]): place `initial_counts`
-    /// particles uniformly at random (seeded), all with zero velocity.
+    /// particles uniformly at random (seeded) and give each a random velocity
+    /// of magnitude `<= cfg.initial_speed` in a random direction (both zero
+    /// when `initial_speed == 0`).
     ///
     /// `workers` is normalized to `1..=64` defensively: the config's public
     /// fields can be constructed directly, bypassing `resolve`'s validation —
@@ -82,38 +86,35 @@ impl Sim {
         let y_size = cfg.y_size as f32;
         for (color_index, &count) in cfg.initial_counts.iter().enumerate() {
             for _ in 0..count {
+                // Position first, then velocity: with `initial_speed == 0` the
+                // velocity draw is skipped entirely, so such configs consume
+                // the Rng exactly as the pre-feature code did (byte-identical
+                // placement).
+                let x = rng.range(0.0, x_size);
+                let y = rng.range(0.0, y_size);
+                let (vx, vy) = random_velocity(&mut rng, cfg.initial_speed);
                 particles.push(Particle {
                     id: next_id,
                     color_index: color_index as u32,
-                    x: rng.range(0.0, x_size),
-                    y: rng.range(0.0, y_size),
-                    vx: 0.0,
-                    vy: 0.0,
+                    x,
+                    y,
+                    vx,
+                    vy,
                 });
                 next_id += 1;
             }
         }
         let source_acc = vec![0.0; cfg.sources.len()];
         let workers = cfg.workers as usize;
-        // Per-color-pair force cutoff, computed once (plan.md §3.2): this is
-        // exactly the `interaction_radius_max * |attraction|` the old
-        // `force_magnitude` recomputed per pair, so it changes no value.
-        let p = cfg.palette.len();
-        let mut force_cutoff = Vec::with_capacity(p * p);
-        for a in 0..p {
-            for b in 0..p {
-                force_cutoff.push(cfg.interaction_radius_max * cfg.attraction[a][b].abs());
-            }
-        }
         Sim {
             cfg,
             particles,
             source_acc,
+            rng,
             tick: 0,
             next_id,
             force_accs: vec![Vec::new(); workers],
             collide_pair_bufs: vec![Vec::new(); workers],
-            force_cutoff,
             hash: SpatialHash::default(),
             collide_hash: SpatialHash::default(),
         }
@@ -172,13 +173,17 @@ impl Sim {
             if emitted > 0.0 {
                 *acc -= emitted;
                 for _ in 0..emitted as u64 {
+                    // Spawned particles get the same random velocity as the
+                    // initial placement (deterministic: the seeded `rng` is
+                    // advanced in fixed tick order).
+                    let (vx, vy) = random_velocity(&mut self.rng, self.cfg.initial_speed);
                     self.particles.push(Particle {
                         id: self.next_id,
                         color_index: source.color_index as u32,
                         x: wrap_pos(source.x, x_size),
                         y: wrap_pos(source.y, y_size),
-                        vx: 0.0,
-                        vy: 0.0,
+                        vx,
+                        vy,
                     });
                     self.next_id += 1;
                 }
@@ -198,7 +203,7 @@ impl Sim {
     /// bit-identical. After all chunks finish, the buffers are folded in fixed
     /// `k` order (`accs[0] += accs[1] += …`), then velocities update. The only
     /// order-sensitive operation is that serial fold, so the result depends on
-    /// `workers` but never on thread count or scheduling (plan.md §4).
+    /// `workers` but never on thread count or scheduling (ARCHITECTURE.md §7).
     fn forces(&mut self) {
         let n = self.particles.len();
         if n < 2 {
@@ -210,6 +215,15 @@ impl Sim {
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
         let cell = self.cell_size();
+        // Particle Life scalars (computed once per tick, a handful of ops; the
+        // force body needs only these — there is no per-color-pair cutoff
+        // anymore, the range is the global `max_radius`).
+        let min_radius = self.cfg.min_radius;
+        let max_radius = self.cfg.max_radius;
+        let max_radius2 = max_radius * max_radius;
+        let mid = (self.cfg.min_radius + max_radius) * 0.5;
+        let inv_half_range = 2.0 / (max_radius - self.cfg.min_radius);
+        let repel = self.cfg.repel;
 
         // Reused buffers: size the accumulators and rebuild the hash in place
         // instead of allocating fresh `Vec`s every tick.
@@ -231,10 +245,15 @@ impl Sim {
             particles: &self.particles,
             hash: &self.hash,
             attraction: &self.cfg.attraction,
-            cutoff: &self.force_cutoff,
             x_size,
             y_size,
             force_scale,
+            min_radius,
+            max_radius2,
+            max_radius,
+            mid,
+            inv_half_range,
+            repel,
         };
         let accs = &mut self.force_accs;
         rayon::scope(|s| {
@@ -264,13 +283,20 @@ impl Sim {
             });
     }
 
-    /// Tick step 3 — integrate: move each particle (`pos += v * dt`).
+    /// Tick step 3 — integrate: damp velocity by `1 - friction`, then move each
+    /// particle (`pos += v * dt`).
     ///
-    /// Per-particle math with no cross-particle dependency, so `par_iter_mut`
-    /// is bit-identical to a serial loop regardless of how rayon splits it.
+    /// Friction first, then position — matches Particle Life's
+    /// `v *= …; pos += v·dt`. Per-particle math with no cross-particle
+    /// dependency, so `par_iter_mut` is bit-identical to a serial loop
+    /// regardless of how rayon splits it (the damping is a deterministic scalar
+    /// op, no wall-clock or scheduling involved).
     fn integrate(&mut self) {
         let dt = self.cfg.dt;
+        let damping = 1.0 - self.cfg.friction;
         self.particles.par_iter_mut().for_each(|p| {
+            p.vx *= damping;
+            p.vy *= damping;
             p.x += p.vx * dt;
             p.y += p.vy * dt;
         });
@@ -296,7 +322,7 @@ impl Sim {
     /// buffers are then resolved **serially in chunk order**, which reproduces
     /// the exact pair sequence of a single serial scan (each pair is assigned
     /// to the chunk of its smaller index, and `for_each_pair` iterates `i`
-    /// ascending) — so parallelism never changes the physics (plan.md §5).
+    /// ascending) — so parallelism never changes the physics (ARCHITECTURE.md §5).
     fn collide(&mut self) {
         let touch = touch_distance(self.cfg.particle_radius);
         let x_size = self.cfg.x_size as f32;
@@ -304,7 +330,7 @@ impl Sim {
         let cell = self.collide_cell_size();
 
         // Rebuild the touch-sized hash and reset the per-chunk pair buffers.
-        // Collision uses its own hash (plan.md §4): the force hash's cell is
+        // Collision uses its own hash (ARCHITECTURE.md §6): the force hash's cell is
         // sized for the force cutoff and would walk ~20× too many pairs here.
         for buf in &mut self.collide_pair_bufs {
             buf.clear();
@@ -452,21 +478,21 @@ impl Sim {
         }
     }
 
-    /// Cell size for the force spatial hash: covers the largest force cutoff.
-    /// The `2 * particle_radius` term is retained unchanged from before the
-    /// collision hash existed, so the force hash grid — and therefore the force
-    /// pair order — is bit-identical to the pre-A code for every config (plan.md
-    /// §4.3: A changes only the *collision* enumeration order).
+    /// Cell size for the force spatial hash: covers the largest force reach —
+    /// the global `max_radius` (the Particle Life range, independent of any
+    /// attraction rule factor). The `2 * particle_radius` term is retained
+    /// unchanged from the pre-A code so the force hash grid — and therefore the
+    /// force pair order — stays bit-identical to the pre-A code for every
+    /// config where the old `interaction_radius_max` value equals `max_radius`
+    /// (plan.md §1.4).
     fn cell_size(&self) -> f32 {
-        self.cfg
-            .interaction_radius_max
-            .max(2.0 * self.cfg.particle_radius)
+        self.cfg.max_radius.max(2.0 * self.cfg.particle_radius)
     }
 
     /// Cell size for the collision spatial hash: the touch distance, capped so
     /// the counting-sort prefix-sum stays cheap even on large sparse worlds
     /// (`<= 512` cells/axis → `<= ~262k` cells). `cell >= touch` keeps the 3×3
-    /// block complete for every touching pair (plan.md §4.2).
+    /// block complete for every touching pair (ARCHITECTURE.md §6).
     fn collide_cell_size(&self) -> f32 {
         let touch = touch_distance(self.cfg.particle_radius);
         let cap = (self.cfg.x_size.max(self.cfg.y_size)) as f32 / 512.0;
@@ -479,8 +505,16 @@ impl Sim {
 // ---------------------------------------------------------------------------
 
 /// Wrap a position into `[0, size)`.
+///
+/// `rem_euclid`'s f32 result can round up to exactly `size` when the true
+/// remainder is within half an ulp below `size` (e.g. the toroidal transform
+/// centroid landing at `-3.1e-6 mod 100` → `99.999997` → rounds to `100.0`).
+/// The Particle Life model makes that reachable, and a position at `== size`
+/// breaks the `0 <= x < size` invariant, so the result is clamped: `size` maps
+/// to `0.0` (the same torus point).
 pub(crate) fn wrap_pos(v: f32, size: f32) -> f32 {
-    v.rem_euclid(size)
+    let r = v.rem_euclid(size);
+    if r >= size { 0.0 } else { r }
 }
 
 /// Shortest signed toroidal delta in `(-size/2, size/2]`.
@@ -494,19 +528,43 @@ pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
     if d > size * 0.5 { d - size } else { d }
 }
 
-/// Signed force magnitude along the line i→j (positive = toward j).
+/// Particle Life force magnitude for an active pair at distance `d`.
 ///
-/// `cutoff = interaction_radius_max * |attraction|` (precomputed once in
-/// [`Sim::new`]); strength falls off linearly to 0 at the cutoff
-/// (ARCHITECTURE.md §5 "Force rule").
-pub(crate) fn force_magnitude(attraction: f32, d: f32, cutoff: f32, force_scale: f32) -> f32 {
-    if attraction == 0.0 {
-        return 0.0;
-    }
-    if d >= cutoff {
-        0.0
+/// Returns the raw value (without `force_scale`); the caller multiplies by
+/// `force_scale`. Two regimes, split at `min_radius` (ARCHITECTURE.md §5
+/// "Force rule", plan.md §1.4):
+///
+/// - `d < min_radius` — **universal repulsion**, independent of `attraction`:
+///   `repel * (d/min_radius - 1)`, i.e. `-repel` at `d = 0` rising to `0` at
+///   `d = min_radius`. This is what gives every pair a stable rest distance and
+///   is why an `attraction == 0` pair still repels when overlapping.
+/// - `d >= min_radius` — **tent**: `attraction * (1 - |d - mid| * inv_half_range)`,
+///   `0` at `min_radius` and `max_radius`, peak `attraction` at `mid`.
+///
+/// `mid = (min_radius + max_radius) * 0.5` and
+/// `inv_half_range = 2 / (max_radius - min_radius)` are precomputed per tick.
+/// The caller early-outs on `d2 >= max_radius²` before the sqrt, so `d` here is
+/// `< max_radius` (the f32 `sqrt` can round `d` up to exactly `max_radius`
+/// when `d2` is just below `max_radius²`; the caller skips that boundary too).
+/// At the exact `d == min_radius` seam the tent's factor
+/// is `1 - |min - mid|·inv_half_range`, which is `0` up to f32 rounding of the
+/// product — deterministic, ≤ ~1 ulp of 0 on well-separated radii.
+///
+/// Sign: positive = attraction (toward the neighbor), negative = repulsion.
+/// `attraction` is symmetric per pair and every other input is a global scalar,
+/// so `force(i, j) == force(j, i)` exactly — equal-and-opposite is preserved.
+pub(crate) fn force_magnitude_particle_life(
+    attraction: f32,
+    d: f32,
+    min_radius: f32,
+    mid: f32,
+    inv_half_range: f32,
+    repel: f32,
+) -> f32 {
+    if d < min_radius {
+        repel * (d / min_radius - 1.0)
     } else {
-        attraction * force_scale * (1.0 - d / cutoff)
+        attraction * (1.0 - (d - mid).abs() * inv_half_range)
     }
 }
 
@@ -515,9 +573,37 @@ pub(crate) fn touch_distance(particle_radius: f32) -> f32 {
     2.0 * particle_radius
 }
 
+/// A random velocity for a freshly placed/spawned particle: a **uniform random
+/// direction** and a magnitude uniform in `[0, max_speed]`. `max_speed <= 0`
+/// returns `(0.0, 0.0)` **without consuming the Rng**, so configs with
+/// `initial_speed = 0` keep the pre-feature Rng sequence (byte-identical
+/// placement).
+///
+/// The direction is sampled by **rejection in the unit disc** (draw `(dx, dy)`
+/// uniformly in `[-1, 1]²` until `0 < dx²+dy² <= 1`, then normalize) instead
+/// of `(cos θ, sin θ)`: f32 `cos`/`sin` are not exactly rounded and differ
+/// across platforms, which would break the "byte-identical on any machine"
+/// guarantee. Every op here (`range`, `sqrt`, division, multiplication) is
+/// IEEE-deterministic.
+pub(crate) fn random_velocity(rng: &mut Rng, max_speed: f32) -> (f32, f32) {
+    if max_speed <= 0.0 {
+        return (0.0, 0.0);
+    }
+    loop {
+        let dx = rng.range(-1.0, 1.0);
+        let dy = rng.range(-1.0, 1.0);
+        let d2 = dx * dx + dy * dy;
+        if d2 > 0.0 && d2 <= 1.0 {
+            let inv = 1.0 / d2.sqrt();
+            let speed = rng.range(0.0, max_speed);
+            return (dx * inv * speed, dy * inv * speed);
+        }
+    }
+}
+
 /// Partition `[0, n)` into `w` contiguous index chunks: chunk `k` owns
 /// `i ∈ [k*n/w, (k+1)*n/w)` (the same partition used by the force step and by
-/// collision detection, plan.md §5.2). The math runs in `u64` so it cannot
+/// collision detection, ARCHITECTURE.md §5). The math runs in `u64` so it cannot
 /// overflow on 32-bit targets at extreme particle counts; `w >= 1` is ensured
 /// by [`Sim::new`]'s clamp.
 fn chunk_bounds(n: usize, w: usize) -> Vec<(usize, usize)> {
@@ -531,22 +617,34 @@ fn chunk_bounds(n: usize, w: usize) -> Vec<(usize, usize)> {
 }
 
 /// Read-only inputs shared by every force chunk in one tick: the particles,
-/// the rebuilt spatial hash, the attraction matrix, the precomputed per-color-
-/// pair cutoffs, and the scalar physics parameters. One context is built per
-/// tick and borrowed (disjointly from the chunk accumulators) by all spawned
-/// tasks, so each chunk runs the identical body via
+/// the rebuilt spatial hash, the attraction matrix, and the scalar Particle
+/// Life parameters (all computed once per tick in [`Sim::forces`]). One context
+/// is built per tick and borrowed (disjointly from the chunk accumulators) by
+/// all spawned tasks, so each chunk runs the identical body via
 /// [`ForceContext::accumulate_chunk`].
 #[derive(Clone, Copy)]
 struct ForceContext<'a> {
     particles: &'a [Particle],
     hash: &'a SpatialHash,
     attraction: &'a [Vec<f32>],
-    /// Flat per-color-pair cutoff, row-major over the square attraction
-    /// matrix: `force_cutoff[ci * palette_len + cj]` (plan.md §3).
-    cutoff: &'a [f32],
     x_size: f32,
     y_size: f32,
     force_scale: f32,
+    /// Rest distance / repulsion boundary (below it every pair repels).
+    min_radius: f32,
+    /// `max_radius²` — the squared-range early-out skips the sqrt for pairs
+    /// at or beyond the reach (the tent is 0 there anyway).
+    max_radius2: f32,
+    /// `max_radius` — after the `sqrt`, `d` can round up to exactly this even
+    /// when `d2 < max_radius2`; such pairs are skipped so the tent's boundary
+    /// factor (which can round far from 0 on narrow tents) never applies.
+    max_radius: f32,
+    /// Tent peak distance `(min_radius + max_radius) * 0.5`.
+    mid: f32,
+    /// `2 / (max_radius - min_radius)` — tent slope.
+    inv_half_range: f32,
+    /// Universal short-range repulsion strength.
+    repel: f32,
 }
 
 impl ForceContext<'_> {
@@ -557,34 +655,63 @@ impl ForceContext<'_> {
     ///
     /// The per-pair body is exactly the canonical serial body — same
     /// `wrap_delta`, distance, attraction lookup, magnitude, and
-    /// equal-and-opposite updates. The `sqrt` is skipped for pairs whose
-    /// magnitude is guaranteed to be zero (`a == 0.0`, or beyond the cutoff),
-    /// which changes no accumulator value (plan.md §3.3).
+    /// equal-and-opposite updates. The `sqrt` is skipped for pairs beyond the
+    /// squared range or coincident (no direction), which changes no accumulator
+    /// value. Note there is **no `attraction == 0` sqrt-skip**: below
+    /// `min_radius` the universal repulsion acts regardless of `attraction`,
+    /// so an `a == 0` pair still repels (plan.md §1.4).
     fn accumulate_chunk(&self, acc: &mut [(f32, f32)], lo: usize, hi: usize) {
         acc.fill((0.0, 0.0));
-        let p = self.attraction.len();
         self.hash
             .for_each_pair_in_range(self.particles, lo, hi, |i, j| {
                 let dx = wrap_delta(self.particles[j].x - self.particles[i].x, self.x_size);
                 let dy = wrap_delta(self.particles[j].y - self.particles[i].y, self.y_size);
                 let d2 = dx * dx + dy * dy;
-                let ci = self.particles[i].color_index as usize;
-                let cj = self.particles[j].color_index as usize;
-                let a = self.attraction[ci][cj];
-                if a == 0.0 {
-                    return; // exact: magnitude would be 0.0 — skip the sqrt
+                if d2 >= self.max_radius2 {
+                    return; // at/beyond the reach — magnitude is 0, skip the sqrt
                 }
                 if d2 == 0.0 {
                     return; // coincident particles: no direction, no force
                 }
-                let c = self.cutoff[ci * p + cj];
+                let ci = self.particles[i].color_index as usize;
+                let cj = self.particles[j].color_index as usize;
+                let a = self.attraction[ci][cj];
                 let d = d2.sqrt();
-                if d >= c {
-                    return; // beyond the cutoff — magnitude is 0.0
+                if d >= self.max_radius {
+                    // `d2 < max_radius2` but the f32 `sqrt` rounded `d` up to
+                    // exactly `max_radius`: the tent is 0 there, and on a
+                    // narrow tent the boundary factor `1 - |d - mid|·inv` can
+                    // round far from 0 (even negative) — skip it (bit-identical
+                    // to before for configs whose boundary factor is exactly
+                    // 0.0, which is all shipped configs and the golden).
+                    return;
                 }
-                let m = force_magnitude(a, d, c, self.force_scale);
+                let raw = force_magnitude_particle_life(
+                    a,
+                    d,
+                    self.min_radius,
+                    self.mid,
+                    self.inv_half_range,
+                    self.repel,
+                );
+                let m = raw * self.force_scale;
                 if m == 0.0 {
-                    return; // covers force_scale == 0.0
+                    // Exact no-op magnitudes only: `force_scale == 0.0`, or a
+                    // factor that rounds to exactly 0 (`a == 0` in the tent
+                    // region; the repel branch's `d/min_radius - 1` at
+                    // `d == min_radius`). `m`'s sign is deterministic — repel
+                    // is `repel * (d/min_radius - 1)` with `d < min_radius`
+                    // (negative), and the tent factor
+                    // `1 - |d - mid|·inv_half_range` is within ~1 ulp of
+                    // non-negative for `d < max_radius` on well-separated
+                    // radii (the boundary itself is skipped above). On a
+                    // degenerate narrow tent (min_radius within ~2^-22
+                    // relative of max_radius) `mid`/`inv_half_range` round so
+                    // coarsely that the factor can go negative in a band just
+                    // below the reach — deterministic, and only where the
+                    // force is meant to be ~0; no sign guard is needed
+                    // (plan.md §1.4).
+                    return;
                 }
                 let inv = 1.0 / d;
                 let (ux, uy) = (dx * inv, dy * inv);
@@ -774,6 +901,10 @@ mod tests {
         assert_eq!(wrap_pos(10.0, 10.0), 0.0);
         assert_eq!(wrap_pos(0.0, 10.0), 0.0);
         assert_eq!(wrap_pos(7.5, 10.0), 7.5);
+        // rem_euclid rounding edge: a true remainder just below `size` (here
+        // -3.1e-6 mod 100 = 99.999997) rounds up to exactly `size`; the clamp
+        // maps it to 0.0 — the same torus point (plan.md §1.5 deviation).
+        assert_eq!(wrap_pos(-0.0000031, 100.0), 0.0);
     }
 
     #[test]
@@ -788,18 +919,104 @@ mod tests {
     }
 
     #[test]
-    fn force_magnitude_cases() {
-        // attraction 0 -> no force (cutoff 80 * |0| = 0; never consulted)
-        assert_eq!(force_magnitude(0.0, 10.0, 0.0, 1.0), 0.0);
-        // d >= cutoff -> no force (cutoff = 80 * 0.5 = 40)
-        assert_eq!(force_magnitude(0.5, 40.0, 40.0, 1.0), 0.0);
-        assert_eq!(force_magnitude(0.5, 41.0, 40.0, 1.0), 0.0);
-        // hand-computed: 0.5 * 1.0 * (1 - 20/40) = 0.25
-        assert_eq!(force_magnitude(0.5, 20.0, 40.0, 1.0), 0.25);
-        // repulsion is negative
-        assert_eq!(force_magnitude(-0.5, 20.0, 40.0, 1.0), -0.25);
-        // force_scale scales linearly
-        assert_eq!(force_magnitude(0.5, 20.0, 40.0, 2.0), 0.5);
+    fn force_magnitude_particle_life_cases() {
+        let (min, max) = (20.0f32, 80.0f32);
+        let mid = (min + max) * 0.5; // 50.0
+        let inv_half_range = 2.0 / (max - min); // 2/60
+        // Repulsion region: -repel at d=0, rising linearly to 0 at d=min_radius.
+        assert_eq!(
+            force_magnitude_particle_life(1.0, 0.0, min, mid, inv_half_range, 1.0),
+            -1.0
+        );
+        assert_eq!(
+            force_magnitude_particle_life(1.0, min * 0.5, min, mid, inv_half_range, 1.0),
+            -0.5
+        );
+        // Monotonic: repulsion weakens as d grows toward min_radius.
+        let f0 = force_magnitude_particle_life(1.0, 0.0, min, mid, inv_half_range, 1.0);
+        let f5 = force_magnitude_particle_life(1.0, 5.0, min, mid, inv_half_range, 1.0);
+        let f15 = force_magnitude_particle_life(1.0, 15.0, min, mid, inv_half_range, 1.0);
+        assert!(f0 < f5 && f5 < f15 && f15 < 0.0, "{f0} < {f5} < {f15} < 0");
+        // repel scales the whole branch (repel = 2 -> -2 at d=0).
+        assert_eq!(
+            force_magnitude_particle_life(1.0, 0.0, min, mid, inv_half_range, 2.0),
+            -2.0
+        );
+        // Tent: peak `attraction` at d=mid (exact), ~0 at both ends (the ends
+        // are 0 up to f32 rounding of `|d - mid| * inv_half_range` — the
+        // `d >= max_radius` boundary is skipped by the squared early-out in the
+        // pair body, so only the d == min_radius seam is ever evaluated).
+        assert_eq!(
+            force_magnitude_particle_life(0.5, mid, min, mid, inv_half_range, 1.0),
+            0.5
+        );
+        assert!(
+            force_magnitude_particle_life(0.5, min, min, mid, inv_half_range, 1.0).abs() < 1e-6
+        );
+        assert!(
+            force_magnitude_particle_life(0.5, max, min, mid, inv_half_range, 1.0).abs() < 1e-6
+        );
+        // The tent factor is symmetric about mid.
+        let up = force_magnitude_particle_life(0.5, mid - 10.0, min, mid, inv_half_range, 1.0);
+        let down = force_magnitude_particle_life(0.5, mid + 10.0, min, mid, inv_half_range, 1.0);
+        assert!((up - down).abs() < 1e-6, "{up} vs {down}");
+        // Negative attraction inverts the tent (repulsion region is unaffected).
+        assert!(force_magnitude_particle_life(-0.5, mid, min, mid, inv_half_range, 1.0) < 0.0);
+        // `a == 0` still repels below min_radius (the key behavioral difference
+        // from the old linear model), and is exactly 0 in the tent region.
+        assert_eq!(
+            force_magnitude_particle_life(0.0, 5.0, min, mid, inv_half_range, 1.0),
+            -0.75
+        ); // 5/20 - 1 == -0.75 exactly
+        assert_eq!(
+            force_magnitude_particle_life(0.0, 30.0, min, mid, inv_half_range, 1.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn negative_force_scale_inverts_forces() {
+        // `force_scale` is only validated as finite (config.rs), so a negative
+        // value is a legal config that inverts every force. Regression guard
+        // for the Particle Life magnitude: the pair body must not drop
+        // inverted-force pairs (their magnitude has the opposite sign of the
+        // attraction). attraction 0.5 with force_scale -1 must push the
+        // particles apart, mirroring the plain attraction (force_scale 1,
+        // attraction -0.5). The pair sits at distance 30 — inside the tent
+        // (min_radius 20 < 30 < max_radius 80), so the attraction governs
+        // (below min_radius the universal repulsion would dominate instead).
+        let toml = |fs: f32| {
+            format!(
+                "x_size = 100\ny_size = 100\ninitial_speed = 0.0\nforce_scale = {fs}\n\n\
+                 [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+                 [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 0.5\n"
+            )
+        };
+        let dx = |fs: f32| {
+            let mut sim = Sim::new(test_config(&toml(fs)), 1);
+            sim.particles[0].x = 10.0;
+            sim.particles[0].y = 50.0;
+            sim.particles[1].x = 40.0;
+            sim.particles[1].y = 50.0; // distance 30: in the tent region
+            let sep = sim.particles[1].x - sim.particles[0].x;
+            sim.tick();
+            (sim.particles[1].x - sim.particles[0].x) - sep
+        };
+        // positive scale: attraction pulls them together (separation shrinks)
+        assert!(
+            dx(1.0) < 0.0,
+            "attraction with force_scale 1 should shrink separation"
+        );
+        // negative scale: the same attraction now pushes them apart
+        assert!(
+            dx(-1.0) > 0.0,
+            "force_scale -1 should invert the force (separation grows)"
+        );
+        // and the two are equal-and-opposite in magnitude
+        assert!(
+            (dx(1.0) + dx(-1.0)).abs() < 1e-6,
+            "inverted force must be equal and opposite"
+        );
     }
 
     // --- initial placement -------------------------------------------------
@@ -807,7 +1024,7 @@ mod tests {
     #[test]
     fn new_places_expected_particles() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 3\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 2\n",
         );
@@ -828,7 +1045,7 @@ mod tests {
     #[test]
     fn emission_rate_two_per_tick() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\n",
         );
@@ -843,7 +1060,7 @@ mod tests {
     #[test]
     fn emission_accumulates_fractional_rate() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 0.5\n",
         );
@@ -863,14 +1080,17 @@ mod tests {
     #[test]
     fn attraction_points_toward_each_other() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n",
         );
         let mut sim = Sim::new(cfg, 1);
+        // Distance 30: inside the tent (min_radius 20 < 30 < max_radius 80),
+        // so the positive attraction governs (below min_radius the universal
+        // repulsion would push them apart instead).
         sim.particles[0].x = 10.0;
         sim.particles[0].y = 10.0;
-        sim.particles[1].x = 20.0;
+        sim.particles[1].x = 40.0;
         sim.particles[1].y = 10.0;
         sim.tick();
         // Positive attraction: p0 pulled toward p1 (+x), p1 toward p0 (-x).
@@ -883,14 +1103,15 @@ mod tests {
     #[test]
     fn repulsion_points_away() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = -1.0\n",
         );
         let mut sim = Sim::new(cfg, 1);
+        // Distance 30 (tent region): a negative attraction repels.
         sim.particles[0].x = 10.0;
         sim.particles[0].y = 10.0;
-        sim.particles[1].x = 20.0;
+        sim.particles[1].x = 40.0;
         sim.particles[1].y = 10.0;
         sim.tick();
         assert!(sim.particles[0].vx < 0.0, "p0 vx = {}", sim.particles[0].vx);
@@ -900,7 +1121,7 @@ mod tests {
     #[test]
     fn self_pair_never_forces_itself() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n",
         );
@@ -912,12 +1133,184 @@ mod tests {
         assert!(sim.particles[0].y.is_finite());
     }
 
+    #[test]
+    fn zero_attraction_pair_still_repels_below_min_radius() {
+        // No attraction rule at all: below `min_radius` the universal
+        // repulsion acts regardless of `attraction` (the key behavioral
+        // difference of the Particle Life model, plan.md §1.4). Beyond
+        // `min_radius` (the tent region) an `a == 0` pair is inert.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 50.0;
+        sim.particles[1].x = 15.0; // distance 5 < min_radius 20
+        sim.particles[1].y = 50.0;
+        sim.tick();
+        assert!(sim.particles[0].vx < 0.0, "p0 vx = {}", sim.particles[0].vx);
+        assert!(sim.particles[1].vx > 0.0, "p1 vx = {}", sim.particles[1].vx);
+        // Equal-and-opposite holds exactly (same magnitude, opposite sign).
+        assert_eq!(sim.particles[0].vx, -sim.particles[1].vx);
+
+        // Distance 30 (tent region): a == 0 -> m == 0.0 exactly -> no force.
+        let cfg2 = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim2 = Sim::new(cfg2, 1);
+        sim2.particles[0].x = 10.0;
+        sim2.particles[0].y = 50.0;
+        sim2.particles[1].x = 40.0;
+        sim2.particles[1].y = 50.0;
+        sim2.tick();
+        assert_eq!(sim2.particles[0].vx, 0.0);
+        assert_eq!(sim2.particles[1].vx, 0.0);
+    }
+
+    #[test]
+    fn friction_damps_velocity_before_integration() {
+        // Two particles 90 apart (> max_radius 80): no force acts, so velocity
+        // changes only by friction. friction = 0.5 -> v *= 0.5 each tick,
+        // applied BEFORE the position update (`v *= 1-friction; pos += v*dt`,
+        // plan.md §1.4), so the position advance uses the damped velocity.
+        let cfg = test_config(
+            "x_size = 200\ny_size = 200\nfriction = 0.5\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 50.0;
+        sim.particles[1].x = 100.0;
+        sim.particles[1].y = 50.0;
+        sim.particles[0].vx = 8.0;
+        sim.tick();
+        assert_eq!(sim.particles[0].vx, 4.0); // 8 * 0.5, exact
+        assert_eq!(sim.particles[0].x, 10.0 + 4.0 * 0.1); // damped velocity used
+        sim.tick();
+        assert_eq!(sim.particles[0].vx, 2.0); // 4 * 0.5, exact
+
+        // friction = 0 -> no damping.
+        let cfg0 = test_config(
+            "x_size = 200\ny_size = 200\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim0 = Sim::new(cfg0, 1);
+        sim0.particles[0].x = 10.0;
+        sim0.particles[0].y = 50.0;
+        sim0.particles[1].x = 100.0;
+        sim0.particles[1].y = 50.0;
+        sim0.particles[0].vx = 8.0;
+        sim0.tick();
+        assert_eq!(sim0.particles[0].vx, 8.0);
+
+        // friction = 1 -> full stop after one tick (degenerate but legal).
+        let cfg1 = test_config(
+            "x_size = 200\ny_size = 200\nfriction = 1.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim1 = Sim::new(cfg1, 1);
+        sim1.particles[0].x = 10.0;
+        sim1.particles[0].y = 50.0;
+        sim1.particles[1].x = 100.0;
+        sim1.particles[1].y = 50.0;
+        sim1.particles[0].vx = 8.0;
+        sim1.tick();
+        assert_eq!(sim1.particles[0].vx, 0.0);
+    }
+
+    // --- random initial / emitted velocities (initial_speed) ----------------
+
+    #[test]
+    fn random_velocity_helper_magnitude_and_direction() {
+        // Magnitude stays in [0, max_speed]; direction is a unit-ish vector
+        // (|v| == speed up to the normalization's f32 rounding).
+        let mut rng = Rng::new(7);
+        let mut any_fast = false;
+        for _ in 0..256 {
+            let (vx, vy) = random_velocity(&mut rng, 5.0);
+            let speed = (vx * vx + vy * vy).sqrt();
+            assert!(speed <= 5.0, "|v| {speed} exceeds max_speed 5");
+            any_fast |= speed > 2.0;
+        }
+        assert!(any_fast, "256 draws must include some |v| > 2");
+
+        // max_speed <= 0 returns zero WITHOUT consuming the Rng: two Rngs
+        // seeded identically diverge only if the zero-draw consumed state.
+        let mut a = Rng::new(1);
+        let mut b = Rng::new(1);
+        assert_eq!(random_velocity(&mut a, 0.0), (0.0, 0.0));
+        let va = a.range(0.0, 1.0);
+        let vb = b.range(0.0, 1.0);
+        assert_eq!(va, vb, "zero max_speed must not consume the Rng");
+    }
+
+    #[test]
+    fn initial_placement_has_random_velocities() {
+        // With initial_speed > 0 every placed particle gets a random velocity
+        // in [0, initial_speed]; with 0 they all start at rest.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 10.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 8\n",
+        );
+        let sim = Sim::new(cfg, 42);
+        assert_eq!(sim.particles.len(), 8);
+        let mut any_moving = false;
+        for p in &sim.particles {
+            let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
+            assert!(speed <= 10.0, "|v| {speed} exceeds initial_speed");
+            assert!(p.vx.is_finite() && p.vy.is_finite());
+            any_moving |= speed > 0.0;
+        }
+        assert!(any_moving, "some particle must actually move");
+
+        // initial_speed = 0 -> all at rest (the pre-feature behavior).
+        let cfg0 = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 8\n",
+        );
+        let sim0 = Sim::new(cfg0, 42);
+        assert!(sim0.particles.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
+    }
+
+    #[test]
+    fn emission_spawns_with_random_velocity() {
+        // A source-emitted particle gets the same random velocity treatment.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 10.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.emit(); // check immediately: a full tick would let collide zero the
+        // coincident spawns' velocities (stop + separate)
+        assert_eq!(sim.particles.len(), 2);
+        let mut any_moving = false;
+        for p in &sim.particles {
+            let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
+            assert!(speed <= 10.0, "|v| {speed} exceeds initial_speed");
+            any_moving |= speed > 0.0;
+        }
+        assert!(any_moving, "emitted particle must move");
+
+        // initial_speed = 0 -> emitted particles start at rest.
+        let cfg0 = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\n",
+        );
+        let mut sim0 = Sim::new(cfg0, 1);
+        sim0.emit();
+        assert!(sim0.particles.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
+    }
+
     // --- collision ---------------------------------------------------------
 
     #[test]
     fn collision_separates_and_stops() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -945,8 +1338,10 @@ mod tests {
 
     #[test]
     fn transformation_consumes_and_spawns() {
+        // repel = 0 / friction = 0 isolate the transform semantics (see
+        // transformation_centroid_respects_the_torus for why).
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
@@ -975,7 +1370,7 @@ mod tests {
     fn transformation_requires_mutual_touch() {
         // A and B far apart: rule must not fire.
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
@@ -998,7 +1393,7 @@ mod tests {
     #[test]
     fn wrap_invariant_holds_after_many_ticks() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 50\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 50\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.8\n",
@@ -1016,7 +1411,7 @@ mod tests {
 
     #[test]
     fn same_seed_is_deterministic() {
-        let toml = "x_size = 100\ny_size = 100\n\n\
+        let toml = "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
                     [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.5\n\n\
@@ -1036,7 +1431,7 @@ mod tests {
     #[test]
     fn different_seeds_diverge() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 20\n",
         );
         let mut a = Sim::new(cfg.clone(), 1);
@@ -1145,17 +1540,19 @@ mod tests {
     #[test]
     fn force_acts_across_the_torus_seam() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n",
         );
         let mut sim = Sim::new(cfg, 1);
-        sim.particles[0].x = 0.5;
+        // Wrapped distance 24 (tent region: min 20 < 24 < max 80), across the
+        // seam — a positive attraction must pull p0 toward p1 (-x).
+        sim.particles[0].x = 12.0;
         sim.particles[0].y = 5.0;
-        sim.particles[1].x = 95.5; // wrapped distance 5 across the seam
+        sim.particles[1].x = 88.0; // wrap_delta(76) = -24: 24 units to the left
         sim.particles[1].y = 5.0;
         sim.tick();
-        // p1 lies 5 units to the left of p0 across the seam: p0 is pulled -x.
+        // p1 lies 24 units to the left of p0 across the seam: p0 is pulled -x.
         assert!(sim.particles[0].vx < 0.0, "p0 vx = {}", sim.particles[0].vx);
         assert!(sim.particles[1].vx > 0.0, "p1 vx = {}", sim.particles[1].vx);
     }
@@ -1163,7 +1560,7 @@ mod tests {
     #[test]
     fn collision_separates_across_the_torus_seam() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -1186,8 +1583,11 @@ mod tests {
     #[test]
     fn transformation_centroid_respects_the_torus() {
         // Two red particles touching across the seam at x = 0.5 and x = 99.5.
+        // repel = 0 / friction = 0 isolate the transform + collide semantics
+        // (the universal repulsion of the life-like defaults would push an
+        // exactly-touching pair apart before collide, per the new model).
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
              [[particles-transformations]]\nresult = \"#0000ff\"\n\n\
@@ -1213,7 +1613,7 @@ mod tests {
     #[test]
     fn collision_at_exact_touch_only_stops() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -1234,7 +1634,7 @@ mod tests {
     #[test]
     fn collision_of_coincident_particles_separates_along_x() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -1256,7 +1656,7 @@ mod tests {
     #[test]
     fn coincident_pair_gets_no_force() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n",
         );
@@ -1275,7 +1675,7 @@ mod tests {
     #[test]
     fn emission_wraps_source_position() {
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 100.0\ny = -5.0\nrate = 1.0\n",
         );
@@ -1290,7 +1690,7 @@ mod tests {
     fn empty_and_single_particle_ticks_do_not_panic() {
         // Empty grid: no particles, no sources.
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -1300,7 +1700,7 @@ mod tests {
 
         // Single particle with a self-attraction rule and a transform present.
         let cfg2 = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
              [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n\n\
@@ -1321,7 +1721,9 @@ mod tests {
 
     #[test]
     fn transformation_quantity_requires_mutual_touch() {
-        let toml = "x_size = 100\ny_size = 100\n\n\
+        // repel = 0 / friction = 0 isolate the transform semantics (see
+        // transformation_centroid_respects_the_torus for why).
+        let toml = "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
                     [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
                     [[particles-transformations]]\nresult = \"#0000ff\"\n\n\
@@ -1354,7 +1756,7 @@ mod tests {
         // pinning the feed-forward semantics (rule N's result is visible to
         // rule N+1 in the same tick).
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\n\n\
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
@@ -1444,7 +1846,7 @@ mod tests {
         // The 100k-particle perf config (mirrors perf.toml; duplicated here so
         // the benchmark never depends on the working directory).
         let cfg = test_config(
-            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\nmin_radius = 20.0\nmax_radius = 80.0\nrepel = 1.0\nfriction = 0.5\n\n\
              [[particles]]\ncolor = \"#1908ab\"\ncount = 40000\n\n\
              [[particles]]\ncolor = \"#458ee7\"\ncount = 40000\n\n\
              [[particles]]\ncolor = \"#b0fb65\"\ncount = 20000\n\n\
@@ -1476,7 +1878,7 @@ mod tests {
         // Sim::tick, so a sampling profiler can't split them; calling the
         // private phase methods directly here gives exact per-phase cost.
         let cfg = test_config(
-            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\nmin_radius = 20.0\nmax_radius = 80.0\nrepel = 1.0\nfriction = 0.5\n\n\
              [[particles]]\ncolor = \"#1908ab\"\ncount = 40000\n\n\
              [[particles]]\ncolor = \"#458ee7\"\ncount = 40000\n\n\
              [[particles]]\ncolor = \"#b0fb65\"\ncount = 20000\n\n\
@@ -1538,15 +1940,28 @@ mod tests {
 
     #[test]
     fn workers_1_is_bit_identical_to_prerefactor() {
-        // Golden anchor (plan.md §4.3/§8.2): the exact post-10-tick state of
-        // the same_seed_is_deterministic config (sources + attraction +
-        // transform), seed 12345. The constant was originally captured from the
+        // Golden anchor: the exact post-10-tick state of the
+        // same_seed_is_deterministic config (sources + attraction + transform),
+        // seed 12345. The constant was originally captured from the
         // pre-parallelization code at commit 66158cc; the collision-sized hash
-        // (plan.md §4) changed the canonical collision resolution order, so it
-        // was re-captured from the post-A working tree (commit ae97c68 +
-        // this milestone's changes). A config with `workers = 1` must reproduce
-        // it byte-for-byte — that special case IS the canonical serial
-        // decomposition (one chunk [0, n), one buffer).
+        // changed the canonical collision resolution order, so it was
+        // re-captured from the post-A working tree (commit ae97c68 + M7's
+        // changes); the fused force magnitude then changed every force by
+        // ≤ 1 ulp, so it was re-captured again from the post-P2 working tree
+        // (commit 8dfcf76 + M8's changes). The Particle Life force model (tent
+        // + universal repulsion + per-tick friction, plan.md §1.4) changes
+        // every force and adds damping, so it was re-captured once more from
+        // the post-A working tree (commit 8dfcf76 + M9's changes). The
+        // `wrap_pos` clamp (plan.md §1.5 deviation) lives in that same tree
+        // but is pinned separately by `wrap_pos_edge_cases` — the golden does
+        // not exercise it (it is byte-identical with the clamp removed). The
+        // random initial/emitted velocities (`initial_speed`, post-review
+        // addition) change every trajectory with `initial_speed > 0`, so the
+        // golden was re-captured again from the current tree — this golden
+        // config uses the default `initial_speed = 10`, so it exercises the
+        // placement and emission Rng draws too. A config with `workers = 1`
+        // must reproduce it byte-for-byte — that special case IS the canonical
+        // serial decomposition (one chunk [0, n), one buffer).
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -1559,81 +1974,81 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (10, 0, 81.25017, 3.3658133, -1.8103162, 0.68712425),
-            (11, 0, 44.329113, 60.432194, -1.1110337, -2.1436787),
-            (12, 0, 27.399023, 6.6741076, 0.9317629, 0.925211),
-            (13, 0, 79.17216, 29.710678, 0.0, 0.0),
-            (14, 0, 58.383907, 62.699287, -1.977544, -0.7913189),
-            (15, 0, 52.93795, 22.06998, -0.99594355, -0.09239743),
-            (16, 0, 78.82062, 24.049765, -0.8730619, -0.015461771),
-            (17, 0, 16.199469, 70.14755, 1.9752666, -0.8822909),
-            (18, 0, 66.670906, 65.60713, -1.3640554, -0.20252031),
-            (19, 0, 64.881165, 38.962162, -2.3032038, -1.1614609),
-            (20, 0, 20.525661, 44.732677, 2.8997676, -0.58392966),
-            (21, 0, 37.090324, 15.414115, 0.8491633, 0.6433935),
-            (22, 0, 14.048136, 13.824148, 1.3134536, 1.3224779),
-            (23, 0, 60.04553, 98.8531, 0.0, 0.0),
-            (24, 0, 90.54493, 52.077538, 0.043991096, -1.010262),
-            (25, 0, 13.910896, 19.168568, 0.0, 0.0),
-            (26, 0, 3.7331393, 60.64767, 1.8017418, -0.9769581),
-            (27, 0, 59.323906, 80.38119, -1.0139583, 0.86281806),
-            (28, 0, 61.62018, 95.17854, 0.0, 0.0),
-            (29, 0, 5.6288157, 71.5111, 1.4733708, -0.5626599),
-            (30, 1, 56.300823, 42.944508, 0.0, 0.0),
-            (31, 1, 32.981205, 36.4717, 3.2222297, 1.2331682),
-            (32, 1, 6.5959673, 4.486294, 0.5651564, 1.2777108),
-            (33, 1, 43.937984, 54.28887, 0.0, 0.0),
-            (34, 1, 13.810818, 57.1875, 1.4938676, -0.8868565),
-            (35, 1, 99.57129, 27.385986, 0.024779255, 0.6395629),
-            (36, 1, 40.784546, 49.267902, 0.0, 0.0),
-            (37, 1, 28.824999, 24.474457, 1.9760754, 1.6034771),
-            (38, 1, 76.85958, 33.596207, -2.522944, 0.57770973),
-            (39, 1, 20.16691, 79.633575, 1.1394955, -1.4851037),
-            (40, 1, 36.416145, 9.081554, 1.2491933, 2.3115652),
-            (41, 1, 80.43231, 80.92068, -1.7980356, -1.0479445),
-            (42, 1, 14.570277, 23.113844, 0.0, 0.0),
-            (43, 1, 47.30916, 43.63615, 0.0, 0.0),
-            (44, 1, 35.323627, 62.254757, 3.5286765, -2.6731148),
-            (45, 1, 76.62009, 62.116184, -3.2763104, -1.5150661),
-            (46, 1, 23.336575, 7.139406, 0.61577135, 0.8633472),
-            (47, 1, 65.60431, 95.53454, 0.0, 0.0),
-            (48, 1, 65.41659, 2.2820776, -1.4683324, 0.52982354),
-            (49, 1, 49.128098, 96.90549, 0.93732715, 0.09877261),
-            (50, 1, 50.696255, 11.563424, -0.0451515, 2.0839286),
-            (51, 1, 22.991491, 82.70132, 1.2271261, -1.1613007),
-            (52, 1, 28.573847, 47.88965, 3.2054765, -0.48173562),
-            (53, 1, 93.77798, 28.002708, -0.9278662, 0.7691433),
-            (54, 1, 43.22374, 44.749645, 0.0, 0.0),
-            (55, 1, 82.79384, 28.012611, 0.0, 0.0),
-            (56, 1, 24.418934, 48.347263, 2.719184, -0.7559122),
-            (57, 1, 79.78631, 85.02438, -1.6593771, -0.70220155),
-            (58, 1, 49.40039, 31.92766, 0.37953627, 3.2384002),
-            (59, 1, 64.3474, 12.43881, -1.1273699, 1.7852266),
-            (60, 0, 56.676785, 52.1954, 0.0, 0.0),
-            (61, 1, 66.30968, 7.89659, -1.1474166, 1.1864578),
-            (62, 0, 44.06593, 48.22023, 0.0, 0.0),
-            (63, 0, 55.591904, 46.616833, 0.0, 0.0),
-            (64, 1, 47.041706, 4.979722, 0.44485623, 1.6346983),
-            (65, 0, 47.339417, 56.15348, 0.0, 0.0),
-            (66, 1, 41.49469, 78.14655, 1.4289749, -2.3548744),
-            (67, 0, 51.549156, 43.64717, 0.0, 0.0),
-            (68, 0, 53.170113, 54.021072, 0.0, 0.0),
-            (69, 1, 22.939249, 33.655323, 1.7979269, 0.9046372),
-            (70, 0, 46.061634, 51.073704, 0.0, 0.0),
-            (71, 1, 41.644985, 9.432338, 0.33430976, 1.492975),
-            (72, 0, 53.974155, 50.25757, 0.0, 0.0),
-            (73, 0, 46.86766, 47.47441, 0.0, 0.0),
-            (74, 1, 65.676125, 17.736664, -0.65470195, 1.346456),
-            (75, 0, 49.81276, 55.32044, 0.0, 0.0),
-            (76, 1, 54.40454, 70.96527, -0.097684175, -1.8280957),
-            (77, 0, 51.598503, 46.069515, 0.0, 0.0),
-            (78, 0, 48.712574, 53.19383, 0.0, 0.0),
-            (79, 1, 3.8632488, 36.864677, 0.2346915, 0.09732793),
-            (80, 0, 52.79121, 47.52433, 0.0, 0.0),
-            (81, 1, 50.867123, 38.45163, -0.0017305993, 0.7280196),
-            (82, 0, 47.18534, 50.219124, 0.0, 0.0),
-            (83, 0, 51.144207, 49.646935, 0.0, 0.0),
-            (84, 1, 38.30623, 31.176104, 0.0, 0.0),
+            (10, 0, 2.7290869, 61.57816, -0.32890332, -0.14883226),
+            (11, 0, 96.39616, 5.438074, -0.3896593, 0.5020499),
+            (12, 0, 31.441359, 36.289864, -0.06568482, 0.09171591),
+            (13, 0, 57.729908, 99.611565, 0.29413265, 0.12130093),
+            (14, 0, 28.776926, 22.69904, 0.0, 0.0),
+            (15, 0, 81.73013, 35.366753, -0.108564615, -0.06433135),
+            (16, 0, 44.759632, 43.83868, 0.0, 0.0),
+            (17, 0, 62.186394, 23.721184, 0.32007372, 0.34787804),
+            (18, 0, 66.508736, 2.7221425, 0.24598913, 0.27612817),
+            (19, 0, 10.708418, 20.836935, -0.49243736, 0.07826619),
+            (20, 0, 93.42964, 26.99673, -0.13337639, -0.101905614),
+            (21, 0, 27.51392, 26.597054, -0.18157631, 0.2402434),
+            (22, 0, 49.65125, 30.864832, 0.4082825, 0.23529536),
+            (23, 0, 21.60714, 22.232294, -0.43996322, 0.018149106),
+            (24, 0, 95.35541, 73.71363, -0.29896045, -0.09925914),
+            (25, 0, 22.206253, 26.652597, -0.4406264, 0.22221327),
+            (26, 0, 75.341225, 66.858864, -0.09267233, -0.20990324),
+            (27, 0, 26.076227, 71.04227, -0.3137514, -0.143932),
+            (28, 0, 8.703765, 89.435486, -0.3419152, -0.21291625),
+            (29, 0, 36.18646, 66.89201, 0.25770688, -0.19904432),
+            (30, 1, 66.39455, 30.702007, -0.15385711, 0.29659402),
+            (31, 1, 54.60636, 96.212105, -0.3228854, -0.44921803),
+            (32, 1, 37.25643, 44.298588, -0.3741241, -0.2439095),
+            (33, 1, 81.76713, 39.69462, -0.1645785, 0.06262289),
+            (34, 1, 93.501144, 77.45065, -0.63938546, -0.1171799),
+            (35, 1, 12.204717, 73.44039, 0.7405617, -0.5275932),
+            (36, 1, 80.08672, 43.329296, -0.2618949, 0.015674688),
+            (37, 1, 49.16597, 10.142642, -0.1487806, 0.46584016),
+            (38, 1, 76.50383, 51.711536, -0.24866444, -0.17210704),
+            (39, 1, 47.181267, 71.20567, -0.020220354, -0.39610225),
+            (40, 1, 52.849335, 15.732435, -0.19126916, 0.327432),
+            (41, 1, 6.637865, 43.863297, 0.0, 0.0),
+            (42, 1, 64.55868, 39.354126, 0.09551531, -0.09049331),
+            (43, 1, 83.55821, 89.29016, -0.35292554, -0.46936503),
+            (44, 1, 63.24411, 79.18344, -0.12984559, -0.25473708),
+            (45, 1, 60.591908, 40.32435, 0.017018098, -0.18403783),
+            (46, 1, 9.704592, 41.295185, 0.0, 0.0),
+            (47, 1, 92.63618, 38.4462, -0.47616518, 0.051472276),
+            (48, 1, 26.030567, 19.790855, 0.0, 0.0),
+            (49, 1, 97.517166, 54.476097, -0.24414364, -0.23287964),
+            (50, 1, 88.41928, 38.737537, -0.31649104, 0.022591922),
+            (51, 1, 84.646255, 70.395294, -0.45547336, -0.57653),
+            (52, 1, 83.39579, 65.98355, -0.34354436, -0.5358757),
+            (53, 1, 82.604996, 96.40261, -0.14458151, -0.26467088),
+            (54, 1, 95.48485, 50.86655, -0.46957135, -0.25024557),
+            (55, 1, 86.17599, 48.855507, -0.18569165, -0.1715348),
+            (56, 1, 30.423714, 43.610188, -0.17999849, -0.00978242),
+            (57, 1, 72.83704, 16.940327, -0.1655673, 0.5387326),
+            (58, 1, 86.61705, 57.898224, -0.25222105, -0.22765344),
+            (59, 1, 18.942698, 86.35772, 0.71771824, -0.25915962),
+            (60, 0, 49.133705, 56.708687, 0.0, 0.0),
+            (61, 1, 66.71785, 7.529627, -0.38220495, 0.73257613),
+            (62, 0, 53.317406, 44.22003, 0.0, 0.0),
+            (63, 0, 43.271484, 51.559555, 0.0, 0.0),
+            (64, 1, 78.98445, 22.507824, -0.1042101, 0.5804943),
+            (65, 0, 56.740406, 52.517536, 0.0, 0.0),
+            (66, 1, 66.01437, 17.933933, -0.27248758, 0.60234696),
+            (67, 0, 46.953335, 45.373257, 0.0, 0.0),
+            (68, 0, 54.709347, 48.072536, 0.0, 0.0),
+            (69, 1, 36.87691, 51.56521, -0.5072426, 0.057363123),
+            (70, 0, 52.60026, 54.750202, 0.0, 0.0),
+            (71, 1, 82.04362, 3.661132, -0.09202857, 0.57792383),
+            (72, 0, 47.45289, 53.247883, 0.0, 0.0),
+            (73, 0, 45.375843, 49.637695, 0.0, 0.0),
+            (74, 1, 5.8603354, 79.391464, 0.6098527, -0.20655477),
+            (75, 0, 51.26516, 46.16652, 0.0, 0.0),
+            (76, 1, 53.662903, 22.23896, -0.16493052, 0.44658053),
+            (77, 0, 53.55799, 51.64387, 0.0, 0.0),
+            (78, 0, 49.23784, 53.181725, 0.0, 0.0),
+            (79, 1, 70.82177, 67.477455, -0.29965204, -0.31022158),
+            (80, 0, 47.11104, 50.369476, 0.0, 0.0),
+            (81, 1, 18.880533, 44.85644, 0.20535374, 0.024272237),
+            (82, 0, 51.98827, 46.719772, 0.0, 0.0),
+            (83, 0, 50.20707, 50.301296, 0.0, 0.0),
+            (84, 1, 12.913937, 60.47345, 0.0, 0.0),
         ];
         assert_eq!(snapshot(&sim), expected);
     }
@@ -1643,7 +2058,7 @@ mod tests {
         // The W-chunk force decomposition, executed once via rayon::scope and
         // once via a plain serial `for k in 0..W` loop over the same chunks,
         // must yield byte-identical velocities: parallelism is a pure
-        // optimization, not a change of physics (plan.md §10.2).
+        // optimization, not a change of physics (ARCHITECTURE.md §7).
         let cfg = test_config(
             "x_size = 200\ny_size = 200\nworkers = 4\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 60\n\n\
@@ -1672,10 +2087,15 @@ mod tests {
             particles: &sim.particles,
             hash: &sim.hash,
             attraction: &sim.cfg.attraction,
-            cutoff: &sim.force_cutoff,
             x_size: sim.cfg.x_size as f32,
             y_size: sim.cfg.y_size as f32,
             force_scale: sim.cfg.force_scale,
+            min_radius: sim.cfg.min_radius,
+            max_radius2: sim.cfg.max_radius * sim.cfg.max_radius,
+            max_radius: sim.cfg.max_radius,
+            mid: (sim.cfg.min_radius + sim.cfg.max_radius) * 0.5,
+            inv_half_range: 2.0 / (sim.cfg.max_radius - sim.cfg.min_radius),
+            repel: sim.cfg.repel,
         };
         let mut accs = vec![vec![(0.0f32, 0.0f32); n]; w];
         for (k, acc) in accs.iter_mut().enumerate() {
@@ -1708,10 +2128,10 @@ mod tests {
         // The W-chunk collision detection, executed once via rayon::scope and
         // once via a plain serial `for k in 0..W` loop over the same chunks,
         // must yield byte-identical particle state after resolution:
-        // parallelism is a pure optimization for collision too (plan.md §5.3),
+        // parallelism is a pure optimization for collision too (ARCHITECTURE.md §5),
         // exactly like the forces test above.
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\nworkers = 4\nparticle_radius = 3.0\ninteraction_radius_max = 80.0\n\n\
+            "x_size = 100\ny_size = 100\nworkers = 4\nparticle_radius = 3.0\nmin_radius = 20.0\nmax_radius = 80.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 200\n",
         );
         let mut sim = Sim::new(cfg, 7);
@@ -1798,7 +2218,7 @@ mod tests {
         // radius 2 (touch 4) in a 100x100 world the collide cell is exactly 4,
         // so x = 4 is a boundary.
         let cfg = test_config(
-            "x_size = 100\ny_size = 100\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+            "x_size = 100\ny_size = 100\nparticle_radius = 2.0\nmin_radius = 20.0\nmax_radius = 80.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
         );
         let mut sim = Sim::new(cfg, 1);
@@ -1827,11 +2247,11 @@ mod tests {
 
     #[test]
     fn workers_changes_output_but_is_self_consistent() {
-        // Documents the plan.md §3 disclaimer: `workers` is part of the
+        // Documents the ARCHITECTURE.md §7 disclaimer: `workers` is part of the
         // determinism tuple. Changing it reorders f32 additions (different
         // rounding), so the outputs differ — but any fixed `workers` value
-        // reproduces itself exactly (plan.md §10.3).
-        let base = "x_size = 100\ny_size = 100\n\n\
+        // reproduces itself exactly (ARCHITECTURE.md §7).
+        let base = "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
                     [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.7\n";
@@ -1868,7 +2288,7 @@ mod tests {
 
         // Case 1: small grid (nx, ny < 3) → the hash uses its O(n²) fallback,
         // whose pair order IS the raw nested loop. Uneven chunks: 100 / 6.
-        let toml = "x_size = 100\ny_size = 100\nworkers = 6\n\n\
+        let toml = "x_size = 100\ny_size = 100\nworkers = 6\ninitial_speed = 0.0\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 100\n\n\
                     [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 0.8\n";
         let cfg = test_config(toml);
@@ -1881,7 +2301,7 @@ mod tests {
 
         // Case 2: more chunks than particles (w = 8 > n = 2): mostly-empty
         // chunks must be harmless and the single pair handled exactly once.
-        let toml2 = "x_size = 100\ny_size = 100\nworkers = 8\n\n\
+        let toml2 = "x_size = 100\ny_size = 100\nworkers = 8\ninitial_speed = 0.0\n\n\
                      [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
                      [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n";
         let cfg2 = test_config(toml2);
@@ -1894,12 +2314,13 @@ mod tests {
 
         // Case 3: 3×3 scan path (nx = ny = 3) with every particle in one cell
         // (0,0), so the scan's only non-empty cell visit yields ascending j —
-        // exactly the raw loop's inner order. `interaction_radius_max = 40`
-        // must be set explicitly: with the default 80 the cell is 80 → nx = 2
-        // and the O(n²) fallback would run instead of the 3×3 path. 10×10
-        // lattice, all pairs within the cutoff (max distance ≈ 31.8 < 0.9 × 40
-        // = 36).
-        let toml3 = "x_size = 100\ny_size = 100\nworkers = 4\ninteraction_radius_max = 40.0\n\n\
+        // exactly the raw loop's inner order. `max_radius = 40` must be set
+        // explicitly: with the default 80 the cell is 80 → nx = 2 and the
+        // O(n²) fallback would run instead of the 3×3 path. 10×10 lattice,
+        // all pairs within the reach (max distance ≈ 31.8 < 40 = max_radius);
+        // `min_radius = 20` keeps some pairs in the repel region and the rest
+        // in the tent, exercising both branches of the magnitude.
+        let toml3 = "x_size = 100\ny_size = 100\nworkers = 4\nmin_radius = 20.0\nmax_radius = 40.0\ninitial_speed = 0.0\n\n\
                      [[particles]]\ncolor = \"#ff0000\"\ncount = 50\n\n\
                      [[particles]]\ncolor = \"#00ff00\"\ncount = 50\n\n\
                      [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.9\n";
@@ -1916,14 +2337,21 @@ mod tests {
     /// `sim.forces()` and compare every resulting velocity against a raw O(n²)
     /// pair accumulation grouped by the same `w` chunks and folded in the same
     /// order (bit-for-bit). Only valid where the hash's pair order equals the
-    /// raw loop's — true for the callers above.
+    /// raw loop's — true for the callers above. Mirrors the production pair
+    /// body exactly (plan.md §1.4), including the scalar Particle Life inputs
+    /// computed the same way as [`Sim::forces`].
     fn assert_force_oracle(cfg: &Config, sim: &mut Sim, w: usize) {
         let n = sim.particles.len();
         let dt = cfg.dt;
         let x_size = cfg.x_size as f32;
         let y_size = cfg.y_size as f32;
-        let rmax = cfg.interaction_radius_max;
         let force_scale = cfg.force_scale;
+        let min_radius = cfg.min_radius;
+        let max_radius = cfg.max_radius;
+        let max_radius2 = max_radius * max_radius;
+        let mid = (cfg.min_radius + max_radius) * 0.5;
+        let inv_half_range = 2.0 / (max_radius - cfg.min_radius);
+        let repel = cfg.repel;
 
         let mut accs = vec![vec![(0.0f32, 0.0f32); n]; w];
         for (k, acc) in accs.iter_mut().enumerate() {
@@ -1933,15 +2361,23 @@ mod tests {
                     let dx = wrap_delta(sim.particles[j].x - sim.particles[i].x, x_size);
                     let dy = wrap_delta(sim.particles[j].y - sim.particles[i].y, y_size);
                     let d2 = dx * dx + dy * dy;
+                    if d2 >= max_radius2 {
+                        continue;
+                    }
                     if d2 == 0.0 {
                         continue;
                     }
                     let d = d2.sqrt();
+                    if d >= max_radius {
+                        continue; // sqrt rounded up to the boundary (see the pair body)
+                    }
                     let a = cfg.attraction[sim.particles[i].color_index as usize]
                         [sim.particles[j].color_index as usize];
-                    let m = force_magnitude(a, d, rmax * a.abs(), force_scale);
+                    let raw =
+                        force_magnitude_particle_life(a, d, min_radius, mid, inv_half_range, repel);
+                    let m = raw * force_scale;
                     if m == 0.0 {
-                        continue;
+                        continue; // force_scale == 0.0, or an exact-zero factor
                     }
                     let inv = 1.0 / d;
                     let (ux, uy) = (dx * inv, dy * inv);
@@ -1979,7 +2415,11 @@ mod tests {
             y_size: 100,
             dt: 0.1,
             particle_radius: 2.0,
-            interaction_radius_max: 80.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.5,
+            initial_speed: 10.0,
             force_scale: 1.0,
             workers: 0,
             palette: vec![

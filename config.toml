@@ -1,0 +1,201 @@
+x_size = 1024
+y_size = 1024
+dt = 0.1
+particle_radius = 2.0
+force_scale = 1.0
+min_radius = 20.0
+max_radius = 60.0
+repel = 1.0
+friction = 0.0
+
+[[particles]]
+color = "#8CD925"
+count = 1000
+
+[[particles]]
+color = "#61B778"
+count = 1000
+
+[[particles]]
+color = "#209E20"
+count = 1000
+
+[[particles]]
+color = "#AFDE76"
+count = 1000
+
+[[particles]]
+color = "#AE10AF"
+count = 1000
+
+[[particles]]
+color = "#9D1997"
+count = 1000
+
+[[particles]]
+color = "#DC7394"
+count = 1000
+
+[[particles-transformations]]
+result = "#DC7394"
+
+[[particles-transformations.particles]]
+particle = "#9D1997"
+quantity = 2
+
+[[particles-transformations]]
+result = "#AE10AF"
+
+[[particles-transformations.particles]]
+particle = "#DC7394"
+quantity = 2
+
+[[particles-transformations.particles]]
+particle = "#8CD925"
+quantity = 1
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#8CD925"
+attraction = -0.04
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#61B778"
+attraction = 0.98
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#209E20"
+attraction = -0.81
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#AFDE76"
+attraction = -0.36
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#AE10AF"
+attraction = -0.05
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#9D1997"
+attraction = 0.01
+
+[[particles-attraction]]
+particle_a = "#8CD925"
+particle_b = "#DC7394"
+attraction = 0.68
+
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#61B778"
+attraction = -0.6
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#209E20"
+attraction = -0.34
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#AFDE76"
+attraction = -0.09
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#AE10AF"
+attraction = 0.75
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#9D1997"
+attraction = -0.97
+
+[[particles-attraction]]
+particle_a = "#61B778"
+particle_b = "#DC7394"
+attraction = -0.61
+
+
+[[particles-attraction]]
+particle_a = "#209E20"
+particle_b = "#209E20"
+attraction = -0.87
+
+[[particles-attraction]]
+particle_a = "#209E20"
+particle_b = "#AFDE76"
+attraction = 0.08
+
+[[particles-attraction]]
+particle_a = "#209E20"
+particle_b = "#AE10AF"
+attraction = 0.85
+
+[[particles-attraction]]
+particle_a = "#209E20"
+particle_b = "#9D1997"
+attraction = -0.65
+
+[[particles-attraction]]
+particle_a = "#209E20"
+particle_b = "#DC7394"
+attraction = 0.98
+
+
+[[particles-attraction]]
+particle_a = "#AFDE76"
+particle_b = "#AFDE76"
+attraction = 0.42
+
+[[particles-attraction]]
+particle_a = "#AFDE76"
+particle_b = "#AE10AF"
+attraction = -0.18
+
+[[particles-attraction]]
+particle_a = "#AFDE76"
+particle_b = "#9D1997"
+attraction = -0.13
+
+[[particles-attraction]]
+particle_a = "#AFDE76"
+particle_b = "#DC7394"
+attraction = -0.23
+
+
+[[particles-attraction]]
+particle_a = "#AE10AF"
+particle_b = "#AE10AF"
+attraction = 0.86
+
+[[particles-attraction]]
+particle_a = "#AE10AF"
+particle_b = "#9D1997"
+attraction = 0.04
+
+[[particles-attraction]]
+particle_a = "#AE10AF"
+particle_b = "#DC7394"
+attraction = 0.42
+
+
+[[particles-attraction]]
+particle_a = "#9D1997"
+particle_b = "#9D1997"
+attraction = 0.89
+
+[[particles-attraction]]
+particle_a = "#9D1997"
+particle_b = "#DC7394"
+attraction = -0.96
+
+
+[[particles-attraction]]
+particle_a = "#DC7394"
+particle_b = "#DC7394"
+attraction = 0.99

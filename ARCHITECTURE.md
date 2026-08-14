@@ -59,7 +59,10 @@ pub struct Color(u32);                 // 0xRRGGBB, top byte always 0
 pub struct Config {
     pub x_size: u32, pub y_size: u32,
     pub dt: f32, pub particle_radius: f32,
-    pub interaction_radius_max: f32, pub force_scale: f32,
+    pub min_radius: f32, pub max_radius: f32, // Particle Life radii (rest distance / reach)
+    pub repel: f32, pub friction: f32,        // universal repulsion strength / per-tick damping
+    pub initial_speed: f32,                   // max random speed for placed/emitted particles
+    pub force_scale: f32,
     pub workers: u32,                  // force + collision-detection chunk count, 1..=64 (default 8)
     pub palette: Vec<Color>,           // index == color index used everywhere
     pub initial_counts: Vec<u32>,      // parallel to palette
@@ -91,15 +94,17 @@ pub struct Sim {
     force_accs: Vec<Vec<(f32, f32)>>, // one accumulator per worker chunk;
                                       // accs[0] holds the folded result
     collide_pair_bufs: Vec<Vec<(usize, usize)>>, // per-chunk collision-pair buffers
-    force_cutoff: Vec<f32>,        // per-color-pair force cutoff (flat row-major)
+    rng: Rng,                        // seeded PRNG: initial placement + emission velocities
     hash: SpatialHash,             // force-sized spatial hash
     collide_hash: SpatialHash,     // touch-sized spatial hash
 }
 ```
 
-There is deliberately **no PRNG stored on `Sim`**: initial placement in `Sim::new` is the
-only randomness, drawn from `Rng::new(seed)` before the struct is returned. All positions
-satisfy `0 <= x < x_size` (a documented invariant maintained by wrapping).
+The **seeded `Rng` is retained on `Sim`**: `Sim::new` draws positions and velocities for the
+initial placement, and `emit` draws a random velocity for every source-spawned particle. It is
+only ever advanced deterministically (seeded, fixed draw order), so reproducibility is
+unaffected. All positions satisfy `0 <= x < x_size` (a documented invariant maintained by
+wrapping).
 
 ### `recording.rs` / `rng.rs`
 
@@ -120,8 +125,10 @@ pub struct Rng(ChaCha8Rng);   // new(seed), range(lo, hi)
 The `Raw*` layer only enforces schema + defaults; `resolve` applies semantics and produces
 the resolved `Config`:
 
-- `x_size`/`y_size` required, `> 0`; `dt`/`particle_radius`/`interaction_radius_max`
-  finite `> 0`; `force_scale` finite.
+- `x_size`/`y_size` required, `> 0`; `dt`/`particle_radius`/`min_radius`/`max_radius`
+  finite `> 0`; **`max_radius > min_radius`** strictly (otherwise the tent's half-range is
+  zero); `repel` finite `>= 0`; `friction` in `[0, 1]`; `initial_speed` finite `>= 0`
+  (`0` = particles start at rest); `force_scale` finite.
 - `workers` in `1..=64` (default 8). The cap bounds the accumulator memory
   (`W × n × 2 × 4` bytes); 64 covers any realistic machine.
 - At least one `[[particles]]`; colors unique.
@@ -142,8 +149,10 @@ emit → forces → integrate → wrap → collide → transform
 ```
 
 1. **emit** — each source accumulates `rate`; `floor(acc)` particles spawn at the source
-   position (wrapped) with zero velocity; the fractional remainder is kept. This makes
-   fractional rates deterministic.
+   position (wrapped) with a random velocity of magnitude `<= initial_speed` in a random
+   direction (drawn from the retained seeded `rng`, so it is deterministic; zero when
+   `initial_speed == 0`); the fractional remainder is kept. This makes fractional rates
+   deterministic.
 2. **forces** — rebuild the spatial hash; split the outer index range `[0, n)` into
    `workers` contiguous chunks; chunk `k` scans every unordered pair `(i, j)`, `j > i`,
    with `i` in its range and applies equal-and-opposite acceleration into its **own**
@@ -151,11 +160,12 @@ emit → forces → integrate → wrap → collide → transform
    parallel vs. serial execution is bit-identical; afterwards they are folded in fixed
    chunk order (`accs[0] += accs[1] += …`), then `v += a * dt`. The only order-sensitive
    operation is the serial fold, so the result depends on `workers` but never on rayon's
-   pool size or scheduling. The pair body skips the `sqrt` for pairs whose magnitude is
-   provably zero — `attraction == 0`, or beyond the precomputed per-color-pair cutoff
-   `interaction_radius_max · |A|` (the exact value the old code recomputed per pair, so
-   this micro-opt is bit-identical; plan.md §3).
-3. **integrate** — `pos += v * dt`.
+   pool size or scheduling. The pair body skips the `sqrt` for pairs beyond the squared
+   range `max_radius²` and for coincident pairs; there is **no `attraction == 0` skip** —
+   below `min_radius` the universal repulsion acts regardless of `attraction` (plan.md §1).
+3. **integrate** — damp then move: `v *= 1 − friction`, then `pos += v * dt`
+   (friction first, matching Particle Life; per-particle and order-independent, so
+   `par_iter_mut` stays bit-identical to serial).
 4. **wrap** — `pos = wrap_pos(pos, size)` (toroidal).
 5. **collide** — rebuild the *collision-sized* hash (§6); detect touching pairs in
    parallel over the same `workers` chunks as forces (chunk `k` scans outer indices
@@ -169,16 +179,45 @@ emit → forces → integrate → wrap → collide → transform
 
 ### Force rule
 
-For colors `a`→`b` with value `A` and center distance `d`:
+Particle Life model (plan.md §1). For a pair at center distance `d` with rule value `A`
+(tent peak in `[-1, 1]`), the raw magnitude is:
 
 ```
-cutoff(a,b) = interaction_radius_max · |A|
-if A == 0 or d >= cutoff → no force
-else magnitude = A · force_scale · (1 − d/cutoff)   // toward neighbor if A>0, away if A<0
+if d <  min_radius : repel · (d / min_radius − 1)     // universal repulsion, −repel at d=0
+else                 A · (1 − |d − mid| · inv_half_range)   // tent: 0 at both ends, peak A at mid
+m = raw · force_scale                                  // toward neighbor if m > 0, away if m < 0
+mid = (min_radius + max_radius) / 2
+inv_half_range = 2 / (max_radius − min_radius)
 ```
+
+- **The range is decoupled from the rule factor**: the tent is zero at `max_radius` for
+  every pair, regardless of `A` (the old model's range was `interaction_radius_max · |A|`).
+  The squared-range early-out (`d2 >= max_radius²`) skips the `sqrt` outside the reach.
+- **Universal repulsion below `min_radius`** gives every pair a stable rest distance; it is
+  independent of `A`, so an `attraction == 0` pair still repels when overlapping (this is
+  why the old `a == 0` sqrt-skip is gone).
+- **Equal-and-opposite holds exactly**: `A` is symmetric (first-rule-wins fills both
+  `[a][b]` and `[b][a]`), `d` is symmetric, and `min_radius`/`mid`/`inv_half_range`/`repel`
+  are global scalars, so `force(i, j) == force(j, i)`.
+- **`m == 0.0` guard** covers the exact no-op cases: `force_scale == 0`, `A == 0` in the
+  tent region, and the repel branch's `d/min_radius − 1` at `d == min_radius`. The tent
+  factor is within ~1 ulp of non-negative for `d < max_radius` on well-separated radii
+  (`|d − mid| · inv_half_range` rounds so `1 − …` is never far from 0); the boundary itself
+  is skipped twice — the `d2 >= max_radius²` early-out, plus a post-`sqrt` check that
+  catches `d` rounding up to exactly `max_radius`, where a degenerate narrow tent (radii
+  within ~2⁻²² relative) could otherwise round the factor far from 0, even negative. So no
+  sign guard is needed and a legal negative `force_scale` still inverts forces.
+- The tent's zeros at `min_radius`/`max_radius` are exact only up to f32 rounding of
+  `|d − mid| · inv_half_range` (the `d == max_radius` boundary is skipped before the
+  magnitude is computed; `d == min_radius` sits at the repel/tent seam, value ≤ ~1 ulp of 0
+  on well-separated radii).
 
 All particles have mass 1, so force is applied directly as acceleration. A particle never
 exerts force on itself; coincident pairs (`d == 0`) are skipped.
+
+**Friction** (`v *= 1 − friction` in `integrate`) dissipates energy every tick, so
+structures form and persist instead of staying a boiling gas. `friction == 0` disables it;
+`friction == 1` stops everything every tick (degenerate but legal).
 
 ### Touch, collision, transformation
 
@@ -201,9 +240,8 @@ instances on `Sim`, one per step, because the two steps need very different cell
 (plan.md §4):
 
 - **Force hash** (`hash`, used by `forces`): cell size =
-  `max(interaction_radius_max, 2·particle_radius)` — the largest force cutoff. Retained
-  exactly as before the collision hash existed, so the force pair order is unchanged for
-  every config.
+  `max(max_radius, 2·particle_radius)` — the largest force reach. (Renamed with the
+  config key: the old cell was `max(interaction_radius_max, …)`.)
 - **Collision hash** (`collide_hash`, used by `collide`): cell size =
   `max(2·particle_radius, max(x_size, y_size) / 512)` — the touch distance, capped so the
   counting-sort prefix-sum stays cheap on large sparse worlds (`≤ 512` cells/axis →
@@ -229,7 +267,9 @@ instances on `Sim`, one per step, because the two steps need very different cell
 The guarantee "same config (incl. `workers`) + seed ⇒ identical state at every tick" is
 enforced structurally:
 
-- **Seeded PRNG** (`ChaCha8Rng`) for initial placement; nothing else is random.
+- **Seeded PRNG** (`ChaCha8Rng`), retained on the sim and drawn in a fixed order: initial
+  placement (position + velocity in `Sim::new`) and spawned-particle velocity (`emit`).
+  Nothing else is random — wall-clock, scheduling, and OS entropy never touch state.
 - **Stable order** — particles are a `Vec` in id order; ids only increase; `transform`
   removal is the sole reorder and is deterministic (descending index removal).
 - **No hash-map iteration** affects state — `HashMap`/`HashSet` are only used as lookups
@@ -247,17 +287,26 @@ enforced structurally:
 - **No wall-clock** influences state. Speed (live) and tick count (headless) only decide
   *how many* ticks run, never *what a tick does*. The live loop uses wall-clock only for
   cadence, which does not touch particle state.
+- **Friction is a deterministic scalar op** (`v *= 1 − friction` in `integrate`) with no
+  cross-particle dependency, so it cannot break reproducibility.
 
 Consequences of the M7 changes: f32 addition is non-associative, so chunked accumulation
 reorders additions and (for configs with attraction) changes the last bits of the physics
 versus the pre-threading output; the collision-sized hash (plan.md §4) likewise reorders
 collision resolution for configs with **overlapping** collisions — attraction-less configs
 are affected by this second change even though their forces are untouched, while isolated
-collisions resolve identically. Both are one-time physics-content changes, not format
-changes: `PTS1`/`VERSION` is untouched and old recordings still play. The `workers`
-reordering alone leaves configs without attraction bit-identical (zero forces reorder as
-zero); `workers = 1` reproduces the canonical serial decomposition of the *current* code —
-the golden constant was re-captured after the collision hash landed.
+collisions resolve identically. M8's fused force magnitude (plan.md §3) was a further,
+independent one-time change (`d · (1/cutoff)` is not bit-identical to `d / cutoff`, so
+every force moved by ≤ 1 ulp). **M9's Particle Life model (plan.md §1) is the next
+one-time change**: a new force curve, universal repulsion, per-tick friction, and the
+`wrap_pos` clamp (rem_euclid's f32 result can round up to exactly `size`; it now maps
+`size` → `0.0`, the same torus point) all shift the canonical trajectory. All of these are
+physics-content changes, not format changes: `PTS1`/`VERSION` is untouched and old
+recordings still play. The `workers` reordering alone leaves configs without attraction
+bit-identical (zero forces reorder as zero); `workers = 1` reproduces the canonical serial
+decomposition of the *current* code — the golden constant was re-captured after the
+collision hash landed, again after the fused force magnitude landed, and again after the
+Particle Life model + wrap_pos clamp landed.
 
 ## 8. Recording format (`PTS1`, version 1)
 
@@ -300,9 +349,17 @@ caps, palette top-byte check, `color_index < palette.len()`) and fails with
 - **Window** — `macroquad::Window::new(…)` is used directly (not `#[macroquad::main]`) so
   headless `run` never creates a window. It blocks until the async body returns.
 - **Cadence** — `ticks_owed(acc, frame_time, speed, dt, cap)` accumulates
-  `frame_time · speed / dt` real-seconds and returns whole ticks, capped per frame; speed
-  is a pure cadence multiplier (`1/dt` ticks/sec at speed 1). Playback is identical but
-  advances frame indices instead of ticking, holding on the last frame.
+  `frame_time · speed / dt` real-seconds (via `accumulate_ticks`) and returns whole ticks,
+  capped per frame; speed is a pure cadence multiplier (`1/dt` ticks/sec at speed 1).
+  Playback is identical but advances frame indices instead of ticking, holding on the last
+  frame.
+- **Spiral-of-death guard (live only)** — the live loop runs the owed ticks under a
+  wall-clock budget: at most `MAX_SIM_SECS_PER_FRAME` (1/60 s) of simulation per rendered
+  frame, checked between ticks, and `settle_cadence` **drops the un-run backlog** (keeping
+  only the fractional remainder) when the budget was hit. A heavy config at high speed
+  therefore degrades smoothly to "as fast as it can go" instead of compounding debt until
+  the window freezes. Wall-clock only decides *how many* ticks run, never *what a tick
+  does* — determinism is unaffected.
 - **Shared drawing** — live and playback both feed `draw_scene` an iterator of
   `(color_index, x, y)`, so one path renders `Particle` and `RecordedParticle` alike.
 
@@ -338,10 +395,12 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
   (`max(2·particle_radius, max(x_size, y_size)/512)`), so collision detection walks only
   pairs that could possibly touch (~170k candidate pairs vs ~7.6M on `perf.toml`).
 - Per-tick allocation is eliminated from the hot loop: `force_accs`, `collide_pair_bufs`,
-  `force_cutoff`, and both spatial-hash buffer sets are reused; `wrap_delta` is
-  branch-based (bit-identical to the old `rem_euclid` form, no f32 division). The force
-  pair body skips the `sqrt` for pairs whose magnitude is provably zero (same-color pairs,
-  or beyond the precomputed per-color-pair cutoff) — bit-identical.
+  and both spatial-hash buffer sets are reused; `wrap_delta` is branch-based (bit-identical
+  to the old `rem_euclid` form, no f32 division). The force pair body skips the `sqrt`
+  beyond the squared range (`d2 >= max_radius²`) and for coincident pairs; the Particle
+  Life scalars (`mid`, `inv_half_range`, …) are computed once per tick, and the
+  per-color-pair `cutoff`/`inv_cutoff` precompute of M8 was removed with the old force
+  rule (plan.md §1). Measured ~neutral on the force phase (+1.9%; see `plan.md`).
 - The force step and collision **detection** run on `workers` threads (default 8) via the
   disjoint-buffer + fixed-fold/chunk-order scheme of §5 — deterministic by construction,
   independent of the rayon pool size. `integrate`/`wrap` use `par_iter_mut`
@@ -365,16 +424,21 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | PRNG | `ChaCha8Rng` seeded from u64 | Stable, reproducible, no OS entropy needed in-core. |
 | Numerics | `f32` for positions/velocities; `dt` `f64` in the file | Memory/bandwidth at 100k particles; header widened for lossless round-trip. |
 | Color | `u32` `0xRRGGBB` newtype + palette indices | Compact, hashable, matches the recording format. |
-| Attraction reach | `cutoff = interaction_radius_max · |A|` | "Smarter cutoff": stronger forces reach farther; one global scale knob. |
+| Attraction reach | Particle Life radii: rest distance `min_radius`, reach `max_radius` (decoupled from the rule factor) | The old `cutoff = interaction_radius_max · |A|` made weak rules barely reach; a global rest distance + full reach is what gives the "alive" membrane/chain behavior (plan.md §1). |
+| Force model | Particle Life: universal repulsion below `min_radius`, tent `A · (1 − |d − mid| · inv_half_range)` above, per-tick friction `v *= 1 − friction` | Emergent structure instead of collapse: every pair gets a stable equilibrium separation, energy is dissipated, `a == 0` pairs still repel when overlapping. One-time deterministic output change (golden re-captured; plan.md §1). |
+| Initial velocity | every placed and source-emitted particle gets a random velocity: uniform direction + magnitude in `[0, initial_speed]` (rejection-sampled unit disc, no `cos`/`sin` — those aren't bit-stable across platforms) | A "live" start instead of a frozen grid; sources spray instead of stacking. `initial_speed = 0` keeps the old rest behavior and consumes no Rng (byte-identical placement). One-time deterministic output change (golden re-captured). |
+| Force sqrt skip | skip the `sqrt` beyond the squared range (`d2 >= max_radius²`) and for coincident pairs | Pairs at/beyond the reach have zero magnitude; there is no `attraction == 0` skip anymore because the universal repulsion acts regardless of `A`. |
 | Touch | global `particle_radius`; touch = `2·radius` | One knob; simple, uniform collision/reaction semantics. |
 | Collision | stop + separate (not elastic) | Clusters settle into solids; matches the "block each other" intent. |
 | Transformation | greedy mutual-touch, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
 | Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
 | Determinism | stable order, fixed pair order, fixed-reduction-order threading | The product's core promise; beats raw throughput. |
 | Threading | `rayon`, force step chunked by `workers` (default 8) into disjoint buffers + serial chunk-index fold | Speed without losing determinism: thread count/scheduling can't change the result. `workers` joins the determinism tuple; `workers = 1` == the canonical serial decomposition. |
-| Force sqrt skip | skip the `sqrt` for pairs with provably-zero magnitude (attraction 0 or beyond the precomputed per-color-pair cutoff) | ~40% of force pairs on `perf.toml` pay nothing for a discarded `sqrt`; bit-identical (same cutoff value, same magnitude expression). |
+| Wrap | `wrap_pos` clamps `rem_euclid`'s result: a true remainder within half an ulp below `size` rounds up to exactly `size`, which would break `0 <= x < size`; it maps to `0.0` (the same torus point) | The Particle Life model makes the edge reachable (asymmetric post-collide positions feed the toroidal transform centroid); one deterministic rounding-clamp (plan.md §1.5 deviation). |
+| GPU backend | **dropped** (was planned as an optional wgpu accelerator, plan.md §2) | B1 worked at small scale, but the wgpu 30 readback map-state failed nondeterministically after sustained submission batches (map rejected / buffer reported invalid; root cause in the wgpu API/core lifecycle, not our kernels). Not worth the milestone; no GPU code remains, and the CPU canonical path was never touched. Revisit with a newer wgpu or pooled staging + `map_buffer_on_submit`. |
+| Interactive cadence | time-budget the sim per frame (`MAX_SIM_SECS_PER_FRAME`) and drop the backlog when the budget is hit | A heavy config at high speed compounds owed ticks into a freeze ("spiral of death"); dropping the backlog makes it degrade smoothly to its throughput ceiling instead. |
 | Collision hash | touch-sized cell `max(2·radius, max(x,y)/512)`, separate from the force hash | Collision only cares about the touch distance; the force-sized cell walked ~20× too many pairs. Deterministic: same pair *set*, new canonical resolution order (golden re-captured). |
 | Collision detection | parallel over `workers` chunks + serial resolution in chunk order | Detection is the expensive, embarrassingly parallel part; resolution mutates shared particles and is order-sensitive (must stay serial). Bit-identical to serial detection. |
-| Cell size | two grids: force `max(interaction_radius_max, 2·radius)`; collision touch-sized, capped 512 cells/axis | One hash can't serve both steps efficiently; two instances keep both rebuilds reallocation-free. |
+| Cell size | two grids: force `max(max_radius, 2·radius)`; collision touch-sized, capped 512 cells/axis | One hash can't serve both steps efficiently; two instances keep both rebuilds reallocation-free. |
 | Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |
 | wasm | headless core + canvas, no macroquad | Browser demo without duplicating physics; entropy avoided via explicit seeds. |

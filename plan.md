@@ -1,425 +1,379 @@
-# plan.md — Faster tick: collision-scaled hash (A), force sqrt skip (B), parallel collision detection (C)
+# plan.md — Particle Life physics (A)
 
-Status: **DONE.** All phases complete: baseline captured (Phase 0), B/A/C implemented with
-tests green (§8), after-measurements recorded (bottom tables), docs updated
-(ARCHITECTURE/AGENTS/README, Phase 4). The wasm demo still builds and is bit-identical to
-native at workers 8 (node harness 14/14). B and C are bit-identical; A reordered collision
-resolution, so the `workers = 1` golden was re-captured (§8.2).
+Status: **DONE** (Part A implemented and verified; Part B dropped — see §2).
+
+This replaces the completed P1/P2 plan (graceful interactive degradation + fused force
+magnitude), which is **DONE** and documented. It also supersedes that plan's model: our force
+rule is now the linear `a·fs·(1 − d/cutoff)` with no damping, and this plan replaces it with the
+Particle Life model (tent + universal short-range repulsion + friction) in **Part A**. The
+originally-planned Part B (an optional wgpu GPU backend) was **dropped** during implementation
+(§2).
+
+Part A comes from a study of `github.com/DicSo92/SandboxScience` (cloned to `/tmp/SandboxScience`,
+read but not copied): its CPU loop is `components/particle-life/ParticleLifeCpu.vue` (`getForce`
++ `updateParticles2D`).
+
+- **A** answers "why does it look more alive": it is the *force model*, not the engine. A is a
+  deterministic, ~100-line change to `config.rs` + `sim.rs` + the TOML schema.
+
+> **Licensing.** SandboxScience is AGPL-3.0. We port the *model* and the *algorithm* (both are
+> public, well-known: Particle Life is Tom Mohr's formulation), and write all Rust **from
+> scratch**. No SandboxScience file is copied or transcribed.
 
 ---
 
-## 1. Why (profiling summary)
+## 0. Context
 
-Profiling (`sample`, the built-in macOS sampler, plus the `profile_phase_breakdown` ignored test)
-on the 100k-particle `perf.toml` shows where the time goes:
-
-| phase | ms/tick | % | parallel? |
-|---|---|---|---|
-| `emit` | 0.00 | 0% | — |
-| `forces` | 18.92 | 37% | ✅ rayon |
-| `integrate` | 0.13 | 0.2% | ✅ rayon |
-| `wrap` | 0.20 | 0.4% | ✅ rayon |
-| **`collide`** | **31.91** | **62%** | ❌ serial |
-| `transform` | 0.00 | 0% | — |
-| **total** | **51.15** | | |
-
-Sampling confirms it:
-
-- Rayon workers are parked ~70% of the time (`__psynch_cvwait` ≈ 55k of ~78k samples); the main
-  thread spends ~35% of its tick time waiting at `LockLatch::wait_and_reset` (load imbalance on
-  the 4P+4E Apple-Silicon cores).
-- The only substantial parallel work is `ForceContext::accumulate_chunk` (force math).
-- For `collide.toml` (60k particles, 109 ms/tick) the serial collision work is even more dominant.
-
-So the parallelization landed on the *smaller* half of the tick. Amdahl's law: with `collide`
-still serial at 62%, the best possible speedup from forces alone is `51.15 / 32.2 ≈ 1.59×`.
-
-Reference numbers (release build, `bench` example, fixed seed 1, 8 rayon threads):
+Measured today (CPU, release, seed 1, workers 8 — the P1/P2 plan's final numbers, quoted for
+context):
 
 | workload | ms/tick |
 |---|---|
-| `perf.toml` (100k, force-heavy) | ~51.6 |
-| `collide.toml` (60k, collision-heavy) | ~108.9 |
-| `emit_transform.toml` (8.5k @ 40 ticks) | ~49.1 |
+| `perf.toml` (100k, force-heavy) | ~24.5 |
+| `collide.toml` (60k, collision) | ~86.8 |
+| `emit_transform.toml` (24.5k, emit/transform) | ~461.8 |
+
+`forces` is ~86% of `perf.toml`. This plan changes *what a force is* (the emergent "life" comes
+from the shape of the force curve, a stable rest distance, universal repulsion, and per-tick
+friction — §1.4). It does **not** make the tick faster (see §6).
 
 ---
 
-## 2. What we'll do
+## 1. Part A — Particle Life force model (deterministic, CPU)
 
-| # | Change | Effect | Output change? |
-|---|---|---|---|
-| **B** | Skip wasted `sqrt` in the force pair loop (zero-attraction pairs) | forces 18.9 → ~14–16 ms (measured: ~neutral — see bottom tables) | **No** (bit-identical) |
-| **A** | Give collision its own touch-sized spatial hash instead of the force-sized one | collide ~32 ms → low single digits on perf.toml (measured: perf 52.1 → 36.7 total — see bottom tables) | **Yes** (collision *order* changes) |
-| **C** | Parallelize collision *detection* (resolution stays serial) | collide detection parallel | **No** on top of A (bit-identical) |
+### 1.1 What changes in the model
 
-A is the big structural win; B is a free, bit-identical micro-win; C recovers parallelism for the
-collision-heavy workloads (`collide.toml`) and is bit-identical to the post-A serial collision.
+| | today | after A |
+|---|---|---|
+| force curve | linear `a·fs·(1 − d/cutoff)`, strongest at `d=0` | tent: `0` at `min_radius` and `max_radius`, peak `a·fs` at `mid` |
+| range | `cutoff = interaction_radius_max · |a|` (range shrinks with `a`) | `max_radius`, **independent** of `a` |
+| short range | only pairs with `a < 0` repel | **universal** repulsion `repel·(d/min_radius − 1)` below `min_radius` |
+| rest distance | none (attractive pairs collapse to contact) | `min_radius` (attraction above, repulsion below) |
+| damping | none (energy conserved) | `v *= 1 − friction` every tick |
 
----
+The behavioral payoff: every pair gets a **stable equilibrium separation** (`min_radius`), so
+like-colored particles crystallize into evenly-spaced membranes/chains instead of collapsing;
+**friction** dissipates energy so structures form and persist instead of staying a boiling gas;
+the **decoupled range** lets a weak attraction still reach the full `max_radius`.
 
-## 3. B — skip the wasted `sqrt` (bit-identical)
+### 1.2 TOML format changes
 
-### 3.1 Problem
+Rename one key and add three (all validated; `#[serde(deny_unknown_fields)]` stays on):
 
-`ForceContext::accumulate_chunk` computes `d2.sqrt()` for **every** candidate pair before it
-knows whether the pair interacts:
+```toml
+# before
+interaction_radius_max = 80.0
+
+# after
+min_radius = 20.0     # NEW  rest distance / repulsion boundary (default 20.0)
+max_radius = 80.0     # RENAME of interaction_radius_max (default 80.0)
+repel      = 1.0      # NEW  universal short-range repulsion strength (default 1.0)
+friction   = 0.5      # NEW  per-tick velocity damping, v *= 1-friction (default 0.5)
+```
+
+- `particle_radius`, `dt`, `force_scale`, `workers`, `[[particles]]`, `[[sources]]`,
+  `[[particles-attraction]]`, `[[particles-transformations]]` are unchanged.
+- `attraction` keeps meaning "rule factor" (tent peak) in `[-1, 1]`; `force_scale` keeps meaning
+  "global gain" (it multiplies both the tent and the repulsion, exactly like Particle Life's
+  `forceFactor`, so a negative `force_scale` still inverts everything).
+
+### 1.3 `config.rs` changes
+
+1. `RawConfig`: rename `interaction_radius_max` → `max_radius`; add `min_radius`, `repel`,
+   `friction` with defaults (`default_min_radius` = 20.0, `default_max_radius` = 80.0,
+   `default_repel` = 1.0, `default_friction` = 0.5).
+2. `Config`: rename `interaction_radius_max` → `max_radius`; add `min_radius`, `repel`,
+   `friction` (all `f32`).
+3. `resolve` validation:
+   - `min_radius` `positive_finite`.
+   - `max_radius` `positive_finite`, and **`max_radius > min_radius`** (strictly) — otherwise
+     the tent's half-range `(max_radius − min_radius)/2` is `0` (division by zero). Error message
+     names both keys.
+   - `repel` finite and `>= 0.0`.
+   - `friction` finite and in `[0.0, 1.0]` (`1.0` = full stop every tick; degenerate but legal).
+4. `Display`: print the new keys (drop `interaction max:`).
+
+### 1.4 `sim.rs` changes
+
+**Force model** (replaces `force_magnitude_fused` and the `force_cutoff`/`inv_cutoff` precompute):
+
+```rust
+/// Particle Life magnitude for an active pair (d in [0, max_radius]).
+/// Returns the raw value; the caller multiplies by `force_scale`.
+///   d <  min_radius : universal repulsion,  -repel at d=0, 0 at d=min_radius
+///   min_radius<=d<max_radius : tent, peak `attraction` at d=mid, 0 at both ends
+///   d >= max_radius : 0 (caller early-outs before the sqrt)
+pub(crate) fn force_magnitude_particle_life(
+    attraction: f32, d: f32, min_radius: f32, mid: f32, inv_half_range: f32, repel: f32,
+) -> f32 {
+    if d < min_radius {
+        repel * (d / min_radius - 1.0)
+    } else {
+        attraction * (1.0 - (d - mid).abs() * inv_half_range)
+    }
+}
+```
+
+- In `Sim::new`, **delete** the `force_cutoff` / `inv_cutoff` vectors and the `Sim` fields
+  (`force_cutoff`, `inv_cutoff`); they are no longer read. The force body needs only the scalar
+  `min_radius`, `max_radius`, `mid = (min_radius + max_radius) * 0.5`,
+  `inv_half_range = 2.0 / (max_radius - min_radius)`, `max_radius²`, and `repel` — all computed
+  once per tick in `forces()` (a handful of scalar ops) and passed through `ForceContext`.
+- `ForceContext`: drop `cutoff`/`inv_cutoff`; add `min_radius`, `max_radius` (or
+  `max_radius2 = max_radius * max_radius`), `mid`, `inv_half_range`, `repel`.
+- Rewrite the pair tail of `accumulate_chunk`:
 
 ```rust
 let d2 = dx * dx + dy * dy;
-if d2 == 0.0 { return; }
-let d = d2.sqrt();                       // paid for ALL ~7.6M pairs
-let a = self.attraction[ci][cj];
-let m = force_magnitude(a, d, self.rmax, self.force_scale); // returns 0 for a==0 / d>=cutoff
+if d2 >= max_radius2 { return; }        // beyond range — skip the sqrt
+if d2 == 0.0 { return; }                // coincident: no direction
+let ci = particles[i].color_index as usize;
+let cj = particles[j].color_index as usize;
+let a = attraction[ci][cj];
+let d = d2.sqrt();
+let raw = force_magnitude_particle_life(a, d, min_radius, mid, inv_half_range, repel);
+let m = raw * force_scale;
+if m == 0.0 { return; }                 // exact zero (d == min_radius/max_radius, or a == 0 in tent region, or force_scale == 0)
+let inv = 1.0 / d;
+let (ux, uy) = (dx * inv, dy * inv);
+acc[i].0 += ux * m;  acc[i].1 += uy * m;
+acc[j].0 -= ux * m;  acc[j].1 -= uy * m;
 ```
 
-In `perf.toml`, ~40% of pairs are same-color (attraction 0) and many more are beyond the cutoff,
-yet every one pays a `sqrt`. The result of that `sqrt` is discarded whenever `m == 0`.
+Notes:
+- The `a == 0.0` sqrt-skip is **gone** — repulsion is independent of `a`, so an `a == 0` pair
+  still repels below `min_radius`. The only sqrt skip left is the squared-range early-out.
+- The `m == 0.0` guard stays (it now also covers the exact `d == min_radius`/`max_radius` and
+  the `a == 0` tent region; `m` is never spuriously negative — see symmetry below).
+- **Equal-and-opposite still holds exactly.** `attraction` is symmetric (first-rule-wins fills
+  both `[a][b]` and `[b][a]`), `d` is symmetric, and `min_radius`/`mid`/`inv_half_range`/`repel`
+  are global scalars, so `force(i,j) == force(j,i)` and the `−` term is exact. The pair-once +
+  chunk-fold structure is untouched.
 
-### 3.2 Change
+**Integrate (friction):**
 
-1. Precompute a **per-color-pair cutoff** once at construction (it depends only on config), and
-   store it on `Sim` as a flat `Vec<f32>` (length `palette_len²`):
+```rust
+fn integrate(&mut self) {
+    let dt = self.cfg.dt;
+    let damping = 1.0 - self.cfg.friction;
+    self.particles.par_iter_mut().for_each(|p| {
+        p.vx *= damping;
+        p.vy *= damping;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+    });
+}
+```
 
-   ```rust
-   // in Sim::new
-   let p = cfg.palette.len();
-   let mut force_cutoff = Vec::with_capacity(p * p);
-   for a in 0..p {
-       for b in 0..p {
-           force_cutoff.push(cfg.interaction_radius_max * cfg.attraction[a][b].abs());
-       }
-   }
-   ```
+(Friction first, then position — matches Particle Life's `v *= …; pos += v·dt`. Per-particle and
+order-independent, so `par_iter_mut` stays bit-identical to serial.)
 
-   (`interaction_radius_max * |a|` is exactly the `cutoff` the old `force_magnitude` recomputed
-   per pair, so this is the same value.)
+**`cell_size`:** use `max_radius` in place of `interaction_radius_max`
+(`max(self.cfg.max_radius, touch_distance(self.cfg.particle_radius))`).
 
-2. Replace `rmax: f32` in `ForceContext` with `cutoff: &'a [f32]` (flat). `palette_len` is
-   `attraction.len()` (the matrix is square).
+**`collide` stays as-is** (a safety net). After A, `min_radius = 20 ≫ touch = 4`, so the
+universal repulsion keeps particles apart and `collide` becomes mostly inert on life-like configs.
+It is deliberately not removed (tick order is sacred; see §1.5).
 
-3. Rewrite the pair body to skip the `sqrt` when the pair is guaranteed non-interacting:
+### 1.5 Determinism
 
-   ```rust
-   let dx = wrap_delta(self.particles[j].x - self.particles[i].x, self.x_size);
-   let dy = wrap_delta(self.particles[j].y - self.particles[i].y, self.y_size);
-   let d2 = dx * dx + dy * dy;
-   let ci = self.particles[i].color_index as usize;
-   let cj = self.particles[j].color_index as usize;
-   let a = self.attraction[ci][cj];
-   if a == 0.0 { return; }                 // exact: magnitude would be 0.0 — skip sqrt
-   if d2 == 0.0 { return; }                // coincident (unchanged)
-   let c = self.cutoff[ci * self.attraction.len() + cj];
-   let d = d2.sqrt();
-   if d >= c { return; }                   // unchanged cutoff check
-   let m = a * self.force_scale * (1.0 - d / c); // keep this EXACT expression shape
-   if m == 0.0 { return; }                 // covers force_scale == 0.0
-   let inv = 1.0 / d;
-   let (ux, uy) = (dx * inv, dy * inv);
-   acc[i].0 += ux * m; acc[i].1 += uy * m;
-   acc[j].0 -= ux * m; acc[j].1 -= uy * m;
-   ```
+- Tick order (`emit → forces → integrate → wrap → collide → transform`) unchanged.
+- `workers`-chunked, pair-once, equal-and-opposite, fixed fold order — unchanged. `workers = 1`
+  still equals the serial decomposition.
+- Friction is a deterministic per-particle scalar op (no wall-clock, no thread scheduling).
+- **This is an output change** (new force curve + damping): regenerate the
+  `workers_1_is_bit_identical_to_prerefactor` golden (and its provenance comment). Recording
+  format `PTS1`/`VERSION = 1` is unchanged (the *bytes* change, not the layout).
 
-4. Change `force_magnitude` to take the precomputed cutoff: signature
-   `force_magnitude(a: f32, d: f32, cutoff: f32, force_scale: f32) -> f32` (drop
-   `interaction_radius_max`; keep the `d >= cutoff → 0` and the `a * force_scale * (1.0 - d/cutoff)`
-   expression unchanged). Update the `force_magnitude_cases` test to pass explicit cutoffs.
+### 1.6 Tests
 
-### 3.3 Why it is bit-identical
+- Config: `min_radius`/`max_radius`/`repel`/`friction` defaults; `max_radius <= min_radius`
+  rejected; `repel < 0` and `friction` out of `[0,1]` rejected; update `example_config_resolves`
+  and `minimal_config_applies_defaults` for the renamed/added keys.
+- Force model (`pub(crate)` helper, directly testable):
+  - repulsion region: `d=0 → -repel`, `d=min_radius → 0`, monotonic in between;
+  - tent: `d=min_radius → 0`, `d=mid → attraction`, `d=max_radius → 0`;
+  - `a == 0` still repels below `min_radius` (the key behavioral difference);
+  - symmetric/equal-and-opposite (reuse the existing sign/direction tests, which keep passing
+    for sign, and add a magnitude symmetry check).
+- Friction: velocity decays by exactly `1 − friction` each tick (a 2-particle hand config).
+- Regenerate the golden (§1.5); `parallel_equals_serial_chunks`,
+  `collision_detection_parallel_equals_serial`, `same_seed_is_deterministic` remain
+  self-consistency and keep passing. Verify the recording golden-byte test still passes (it pins
+  the *format*, not physics).
 
-- `a == 0.0` early-out: the old code computed `d` then returned `0.0` from `force_magnitude`
-  (which contributes nothing to any accumulator). Skipping the `sqrt` changes no value.
-- `cutoff` precomputed once == the old per-pair `interaction_radius_max * attraction.abs()`
-  (same two operands, same multiply).
-- The `d >= c` check and the magnitude expression `a * force_scale * (1.0 - d / c)` are
-  byte-for-byte the same operations in the same order.
+### 1.7 Config-file migration
 
-**Regression signal:** the existing `workers_1_is_bit_identical_to_prerefactor` test pins the
-pre-threading state, and `workers = 1` == the serial loop. After B, that test **must still
-pass unchanged** — it is the proof that B changed no output.
-
-> Optional (NOT bit-identical, skip by default): also early-out `d2 >= c*c` (squared cutoff)
-> before the `sqrt` to skip *out-of-range* pairs too. `d2 >= cutoff²` is not exactly equivalent
-> to `sqrt(d2) >= cutoff` at the boundary, so this can flip a 1-ulp case and would need golden
-> regen. Do it only if the bit-identical version is measured as insufficient; it can be bundled
-> with A's golden regen.
-
----
-
-## 4. A — collision-sized spatial hash (changes output)
-
-### 4.1 Problem
-
-`Sim::cell_size()` returns `interaction_radius_max.max(2.0 * particle_radius)`. In `perf.toml`
-that is `max(80, 4) = 80`, so collision detection — which only cares about a **4-unit touch
-distance** — walks the full ~7.6M-pair force neighborhood *serially* just to find a handful of
-touching pairs (~20× more pairs than necessary). That is the 31.9 ms.
-
-### 4.2 Change
-
-Give collision its **own** hash with a touch-appropriate cell size, leaving the force hash
-untouched.
-
-1. Add a second field to `Sim`: `collide_hash: SpatialHash` (init `SpatialHash::default()` in
-   `Sim::new`). `hash` stays for forces; `collide_hash` is for collision. Two instances avoids
-   the per-tick realloc that a single hash would suffer when the cell size flips 80 ↔ small.
-
-2. Add a collision cell size:
-
-   ```rust
-   fn collide_cell_size(&self) -> f32 {
-       let touch = 2.0 * self.cfg.particle_radius;
-       // Cap the grid so the counting-sort prefix-sum stays cheap even on large
-       // sparse worlds (<= 512 cells/axis -> <= ~262k cells); cell >= touch keeps
-       // the 3x3 block complete for every touching pair.
-       let cap = (self.cfg.x_size.max(self.cfg.y_size)) as f32 / 512.0;
-       touch.max(cap)
-   }
-   ```
-
-   - `perf.toml` (6144²): cell `max(4, 12) = 12` → 512×512 cells, ~170k candidate pairs
-     (was 7.6M) — ~45× fewer, with a ~0.2 ms prefix-sum.
-   - `collide.toml` (800², touch 12): cell already 12 → A is a no-op there (its old shared cell
-     was already `max(12,12)=12`); C handles that case.
-   - The `touch.max(cap)` lower bound keeps the 3×3 block correct: two particles within `touch`
-     differ by at most one cell in each axis when `cell >= touch`.
-
-3. In `collide()`, rebuild and scan `collide_hash` with `collide_cell_size()` instead of the
-   shared `hash`/`cell_size()`. `forces()` keeps using `hash`/`cell_size()` unchanged.
-
-4. `SpatialHash` itself is **unchanged** — `rebuild` already reallocates on grid-size change and
-   `for_each_pair`/`for_each_pair_in_range` work for any cell size.
-
-### 4.3 Determinism
-
-A changes **only the collision pair enumeration order**, not the pair *set* (all touching pairs
-are still found). Output changes only where overlapping collisions are resolved in a different
-order; isolated collisions are unaffected. It is still fully deterministic — just a new canonical
-order, exactly like the earlier `workers` change.
-
-**Consequence:** the canonical trajectory changes again, so the `workers_1_is_bit_identical_to_prerefactor`
-golden constant must be **regenerated** (re-capture the post-A `workers = 1` state, update the
-provenance comment). Recording *format* (`PTS1`, `VERSION = 1`) is untouched.
+- `perf.toml`: `max_radius = 80.0`, `min_radius = 20.0`, `repel = 1.0`, `friction = 0.5`
+  (life-like; the force benchmark now exercises the tent + repulsion branches).
+- `example.toml`: same life-like values (this is the "does it look alive" demo).
+- `collide.toml`: `max_radius = 12.0`, `min_radius = 1.0`, `repel = 0.0`, `friction = 0.0` —
+  keeps it a **pure collision** benchmark (no universal repulsion, no damping, no attraction →
+  forces are all zero, collide path unchanged).
+- `emit_transform.toml`: `max_radius = 60.0`, `min_radius = 20.0`, `repel = 1.0`,
+  `friction = 0.0` (keep it emit/transform-stressing; re-baseline).
 
 ---
 
-## 5. C — parallel collision detection (bit-identical on A)
+## 2. Part B — optional GPU backend (wgpu compute): **dropped**
 
-### 5.1 Problem
+The wgpu backend was **implemented far enough to hit a blocking reliability wall and dropped**
+from this milestone. What happened, recorded honestly:
 
-After A, `perf.toml` collision detection is cheap (~0.3 ms), but `collide.toml` still does a
-~3.6M-pair detection scan serially (its cell is already 12). Detection is the expensive,
-*embarrassingly parallel* part; resolution must stay serial (it mutates shared particles
-zero-velocity + separate, and is order-sensitive).
+- The full B1 skeleton was built and worked at small scale: headless wgpu device, counting-sort
+  binning + Hillis–Steele prefix sum + neighbor-gather forces + advance (all WGSL written from
+  scratch), a feature gate, `--backend cpu|gpu`, `bench --backend gpu`, and a CPU/GPU parity test
+  that passed (100 particles, 20 ticks: max position delta ≈ 1.0).
+- The readback pattern then failed **nondeterministically** after sustained batches of GPU work
+  (~50–290 un-polled ticks, threshold varied run to run): the staging-buffer map was rejected
+  (`BufferAsyncError`) or the buffer reported invalid mid-submission. Root cause was never pinned
+  exactly — it lives in the wgpu 30 API/core map-state lifecycle (map rejection via
+  `map_context.mapped_range`, then `Fallible::Invalid` buffer creation after enough work), not in
+  our kernels (a Validation error scope around the tick submissions stayed clean).
+- Rather than burn the milestone on an optional accelerator, **B is dropped**. The CPU engine
+  keeps every guarantee; the deterministic Part A stands alone.
 
-### 5.2 Change
+Decision log entry: "GPU backend dropped (wgpu 30 readback map-state reliability); revisit with a
+newer wgpu, a dedicated readback thread, or `map_buffer_on_submit` + pooled staging buffers, and
+re-open this plan section." Nothing from the B1 code remains in the tree; `Cargo.toml` has no
+wgpu/bytemuck/pollster, and no `gpu` feature.
 
-Split collision **detection** into `workers` chunks exactly like `forces`, collect touching pairs
-into per-chunk buffers, then resolve serially in chunk order.
+## 3. Measurement-first workflow
 
-1. Replace the `Sim` field `collide_pairs: Vec<(usize, usize)>` with
-   `collide_pair_bufs: Vec<Vec<(usize, usize)>>` (length `workers`, initialized in `Sim::new`).
+Follow the established convention: baseline in Phase 0, re-measure after each phase, record in
+the tables at the bottom. Commands (target-dir pinned per the gotcha):
 
-2. Factor the chunk-bound computation into a helper shared by `forces` and `collide`
-   (the existing u64-safe `chunks` code in `forces`):
-
-   ```rust
-   fn chunk_bounds(n: usize, w: usize) -> Vec<(usize, usize)> {
-       let (n_u, w_u) = (n as u64, w as u64);
-       (0..w).map(|k| {
-           let k_u = k as u64;
-           ((k_u * n_u / w_u) as usize, ((k_u + 1) * n_u / w_u) as usize)
-       }).collect()
-   }
-   ```
-
-3. Rewrite the detection half of `collide()`:
-
-   ```rust
-   let touch = touch_distance(self.cfg.particle_radius);
-   let cell = self.collide_cell_size();
-   let x_size = self.cfg.x_size as f32;
-   let y_size = self.cfg.y_size as f32;
-
-   for buf in &mut self.collide_pair_bufs { buf.clear(); }
-   self.collide_hash.rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
-
-   let w = self.cfg.workers as usize;
-   let chunks = chunk_bounds(self.particles.len(), w);
-   // disjoint borrows, mirroring forces(): particles/hash immutable, buffers mutable
-   let (particles, hash, bufs) = (&self.particles, &self.collide_hash, &mut self.collide_pair_bufs);
-   rayon::scope(|s| {
-       for (k, &(lo, hi)) in chunks.iter().enumerate() {
-           let buf = &mut bufs[k];
-           s.spawn(move |_| {
-               hash.for_each_pair_in_range(particles, lo, hi, |i, j| {
-                   let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
-                   let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
-                   if dx * dx + dy * dy <= touch * touch {
-                       buf.push((i, j));
-                   }
-               });
-           });
-       }
-   });
-
-   // resolve serially in chunk order
-   for buf in &self.collide_pair_bufs {
-       for &(i, j) in buf {
-           /* ...existing resolution body, unchanged... */
-       }
-   }
-   // existing re-wrap loop, unchanged
-   ```
-
-4. The resolution body (zero both velocities, separate along the center line, `d2 == 0` → +x)
-   and the re-wrap loop are copied **unchanged**.
-
-### 5.3 Why it is bit-identical to post-A serial collision
-
-`for_each_pair` = `for_each_pair_in_range(0, n)` iterates outer `i` in ascending order. Chunk `k`
-produces pairs with `i ∈ [lo_k, hi_k)` in the same inner order; iterating the buffers in chunk
-order `0..W` therefore yields the **identical pair sequence** as the serial scan. Detection reads
-positions before any resolution mutates them (all buffers are filled first), and resolution runs
-in that same sequence — so the result is byte-for-byte the same as serial. This mirrors the
-existing `parallel_equals_serial_chunks` argument for forces.
+```sh
+cargo build --release --example bench --target-dir /Users/clemento/Dev/Projects/particle-sim/target
+cargo test --release --target-dir /Users/clemento/Dev/Projects/particle-sim/target
+./target/release/examples/bench 200 perf.toml collide.toml emit_transform.toml
+cargo test --release --target-dir /Users/clemento/Dev/Projects/particle-sim/target -- --ignored profile_phase_breakdown --nocapture
+# live check: cargo run --release -- run example.toml   (is it "alive"?)
+```
 
 ---
 
-## 6. Interactions & execution order
+## 4. Execution order
 
-- **B** is independent and bit-identical — safe to do first; it must not break any test.
-- **A** changes collision ordering (output change) and must regenerate the golden constant.
-- **C** is bit-identical *given* A's cell size and detection; do it after A and add its own
-  parallel==serial test.
-
-Recommended order: **B → A → C**, measuring after each. A and C together are efficiently
-followed by a single golden regen (B needs none).
+1. **Phase 0 — baseline.** `bench` + phase breakdown on the three workloads; record below.
+2. **Phase 1 — Part A.** `config.rs` + `sim.rs` + configs; tests; regenerate golden; re-baseline;
+   manual live check of `example.toml` (tune `min_radius`/`max_radius`/`repel`/`friction` until it
+   reads as "life-like"). Record numbers.
+3. **Phase 2 — docs** (§5). *(Part B1 was planned here; dropped — §2.)*
 
 ---
 
-## 7. Expected wins (measure; do not trust until confirmed)
+## 5. Docs to update
 
-| workload | now | after B | after A | after C |
-|---|---|---|---|---|
-| `perf.toml` | ~51.6 | ~48–50 | ~20–22 | ~19–21 |
-| `collide.toml` | ~108.9 | ~108.9 (forces tiny there) | ~108.9 (A no-op) | ~25–40 |
-| `emit_transform.toml` | ~49 @ 8.5k | small | small | detection parallel, but the O(k²) coincident pile at the source point remains (out of scope) |
-
-`emit_transform.toml`'s superlinear cost is the O(k²) collision pairs *within one cell* of the
-shared source point (100 particles/tick pile up at one coordinate); A's smaller cell doesn't
-reduce a coincident pile, and it is deliberately out of scope here.
-
-> Predictions only — measured, authoritative numbers are in the tables at the bottom of
-> this file. A landed below the prediction on `perf.toml` (36.7 ms/tick vs the ~20–22
-> hoped; the serial collide scan on that config is smaller than the profile suggested).
+- **ARCHITECTURE.md** — §5 "Force rule" (tent + repulsion + friction; decoupled range); §9
+  (interactive loop unchanged — no GPU mode); §12 performance (post-A rows only); §13 decision
+  log (new force model; GPU backend dropped + why; AGPL boundary note).
+- **AGENTS.md** — gotchas: the force magnitude is the Particle Life tent + universal repulsion
+  (changing it changes output → regen golden); friction in `integrate`; `max_radius`/`min_radius`
+  (renamed from `interaction_radius_max`); `wrap_pos` clamps `rem_euclid`'s `size` rounding.
+- **README.md** — TOML schema for the new keys (`min_radius`/`max_radius`/`repel`/`friction`,
+  `interaction_radius_max` renamed); no GPU section (backend dropped).
 
 ---
 
-## 8. Tests
+## 6. Risks / non-goals
 
-**Existing tests** should keep passing, with two exceptions noted below.
-
-New / changed:
-
-1. **B:** update `force_magnitude_cases` to the new `(a, d, cutoff, force_scale)` signature.
-   `workers_1_is_bit_identical_to_prerefactor` **must pass unchanged** after B (proof of no
-   output change).
-2. **A:** regenerate `workers_1_is_bit_identical_to_prerefactor` (new canonical `workers = 1`
-   state; update the provenance comment). Add a collision-coverage test: particles placed so
-   they touch **across a cell boundary** under `collide_cell_size()` must still be detected and
-   separated (guards the `cell >= touch` invariant).
-3. **C:** add `collision_detection_parallel_equals_serial` — run detection once via `rayon::scope`
-   and once via a plain `for k in 0..W` loop over the same chunks, assert identical state; this
-   locks in "parallelism is a pure optimization" for collision, exactly like the forces test.
-4. Keep `parallel_equals_serial_chunks` (forces) green; B must not disturb it.
+- **A changes the canonical trajectory** (new curve + friction) — accepted; regenerate the golden.
+  Recording format untouched.
+- **A does not make the tick faster** — it may be a hair *slower* (one extra branch per pair,
+  repulsion needs the sqrt even for `a == 0`). The win is behavioral.
+- **Part B dropped** — see §2: the wgpu 30 readback map-state issue was not worth the milestone;
+  no GPU code remains, and the CPU determinism guarantee is untouched (there was never any GPU
+  code in the canonical path).
+- **Non-goals for now:** per-color-pair `min_radius`/`max_radius` matrices (SandboxScience's
+  extra variety; classic Particle Life uses global radii — revisit only if global radii prove
+  insufficient); SIMD on the CPU force loop; the GPU backend (§2).
 
 ---
 
-## 9. Docs to update
+## Baseline (Phase 0) — measured 2026-08-14, load avg ~4, release, seed 1, workers per config
 
-- **ARCHITECTURE.md** — §3 (`Sim` fields: `force_cutoff`, `collide_hash`, `collide_pair_bufs`),
-  §5 (collide step: touch-sized hash + parallel detection / serial resolution), §6 (two hashes:
-  force-sized and collision-sized; why the cell sizes differ), §12 (performance), decision log
-  (two new rows: collision-sized hash; parallel collision detection).
-- **AGENTS.md** — non-negotiables: add "collision uses its own touch-sized hash; forces uses the
-  interaction-radius-sized hash" and "parallel collision detection must merge chunk buffers in
-  chunk order to preserve the serial resolution order". Update the repo-map bullet for `sim.rs`.
-- **README.md** — only if the config surface changes (it does not; `workers` is unchanged). Add a
-  one-line performance note if desired.
+3 interleaved runs of `bench 200`; the middle value is reported. Phase breakdown on
+`perf.toml` (60 ticks): forces 20.301 ms/tick (85.6%), collide 3.189 (13.4%), integrate
+0.079, wrap 0.146, emit/transform ~0, total 23.716.
 
-No new crate dependencies (`rayon` is already present); no `cargo add` needed.
-
----
-
-## 10. Phased execution
-
-### Phase 0 — re-baseline
-Run the harness and the phase test on `perf.toml`, `collide.toml`, `emit_transform.toml` and
-record numbers in the tables at the bottom of this file (before touching any code).
-
-### Phase 1 — B (bit-identical force sqrt skip)
-Implement §3. `cargo test --release` green, **including the unchanged golden test**. Record the
-`after B` number.
-
-### Phase 2 — A (collision-sized hash)
-Implement §4. Regenerate the golden constant (§8.2). Record the `after A` number.
-
-### Phase 3 — C (parallel collision detection)
-Implement §5. Add `collision_detection_parallel_equals_serial` (§8.3). Record the `after C`
-number.
-
-### Phase 4 — docs
-Update ARCHITECTURE.md and AGENTS.md (§9).
-
----
-
-## 11. Risks / non-goals
-
-- **A changes the canonical trajectory** for configs with overlapping collisions (deterministic;
-  recording format unchanged). Regenerate the golden and note it in the docs.
-- **Resolution stays serial** — "stop + separate" mutates shared particles and is order-sensitive;
-  parallelizing it would need constraint-graph coloring and is out of scope.
-- **`emit_transform.toml`'s O(k²) coincident pile** is out of scope (a benchmark-specific dense
-  point source), as is the `wrap_pos` `fmodf` micro-opt.
-- The `512` in `collide_cell_size` is a heuristic cap (bounds the prefix-sum); it is tunable and a
-  linked-list cell build is a possible later refinement if fine grids ever matter.
-
----
-
-## Baseline (current) — filled in during Phase 0
-
-| workload | ms/tick |
+| workload | ms/tick (CPU) |
 |---|---|
-| perf.toml | 52.092 (200 ticks, 100k particles; first session 54.316) |
-| collide.toml | 119.541 (200 ticks, 60k particles; first session 116.500) |
-| emit_transform.toml | 47.414 @ 8.5k (40 ticks); 537.052 @ 24.5k (200 ticks) |
+| perf.toml | 24.7 (24.215 / 24.865 / 24.706) |
+| collide.toml | 82.7 (83.714 / 82.749 / 82.467) |
+| emit_transform.toml | 423.9 (423.921 / 425.378 / 423.671) |
 
-## After B / A / C — filled in per phase
+## After Part A — measured 2026-08-14, same load/session protocol as Phase 0
 
-| workload | after B | after A | after C | total speedup vs baseline |
-|---|---|---|---|---|
-| perf.toml | 54.948 | 36.684 | 29.778 | 1.75× |
-| collide.toml | 120.268 | 120.409 | 89.815 | 1.33× |
-| emit_transform.toml | 49.998 @ 8.5k | 49.145 @ 8.5k | 46.257 @ 8.5k | 1.03× (@ 8.5k); 537.1 → 445.6 @ 24.5k = 1.21× |
+3 interleaved runs of `bench 200`; middle value reported. Phase breakdown on `perf.toml`
+(60 ticks): forces 20.685 ms/tick (86.8%), collide 2.914 (12.2%), integrate 0.082, wrap
+0.146, emit/transform ~0, total 23.828 (pre-A: forces 20.301, total 23.716 — ~neutral,
+forces +1.9% as predicted in §6: the `a == 0` sqrt-skip is gone and the uniform
+`max_radius` reach does more sqrts than the old `|a|·max_radius` cutoffs).
 
-Session protocol: release build, `bench` example, fixed seed 1, `workers` default 8.
-Baseline was re-measured in the same session as the after-columns for a like-for-like
-comparison. Run-to-run noise on this laptop is several percent; B measured
-neutral-to-slightly-slower in both sessions (perf +5.5%, collide +0.6%, emit40 +5.5% vs
-the in-session baseline) — it is kept because it is bit-identical, removes ~40% of `sqrt`
-calls on force-heavy configs, and its win/loss is machine-dependent (wasm32 has no
-hardware `sqrt`, so it should help there).
+| workload | ms/tick | note |
+|---|---|---|
+| perf.toml | 24.9 (24.862 / 24.866 / 25.293) | force model now tent+repel+friction |
+| collide.toml | 86.2 (86.217 / 86.802 / 85.817) | repel=0/friction=0 → unchanged path, but +4%: the force step still scans and sqrts every in-range pair before the `m == 0.0` guard (no `a == 0` skip) |
+| emit_transform.toml | 229.7 (226.795 / 229.659 / 232.796) | ~2× faster than 423.9: the new physics spreads the source pile (rest distance 20, friction 0) so far fewer close pairs and far fewer transforms fire (24498 vs 24494 particles) |
 
-**Conclusions**
+### Deviations from the plan (Phase 1)
 
-- **A (collision-sized hash) is the big win on `perf.toml`: 52.1 → 36.7 ms/tick** (collide
-  scan drops from ~7.6M candidate pairs to ~170k). On `collide.toml` A is a no-op (its
-  touch-sized cell was already the shared cell), exactly as predicted.
-- **C (parallel detection) recovers the collision-heavy workload: `collide.toml` 120.4 →
-  89.8 ms/tick** and shaves a further ~7 ms on `perf.toml` (36.7 → 29.8). Serial
-  resolution still bounds `emit_transform.toml`'s O(k²) coincident pile (out of scope).
-- **B measured neutral-to-slightly-slower** on this machine (see the session note above);
-  it stays as specified — bit-identical, no risk.
-- Total vs the pre-parallelization M5 build: `perf.toml` 100.2 → 29.8 ms/tick ≈ **3.4×**.
-- B/C are bit-identical (no golden change); A reordered collision resolution, so the
-  `workers_1_is_bit_identical_to_prerefactor` golden was re-captured post-A (§8.2).
+1. **`wrap_pos` clamp (bug the new model exposed).** `rem_euclid`'s f32 result can round up to
+   exactly `size` when the true remainder is within half an ulp below `size` (the toroidal
+   transform centroid landed at `-3.1e-6 mod 100` → `99.999997` → `100.0`). Pre-A physics
+   never reached it; the new model's asymmetric post-collide positions make it reachable, and
+   a particle at `x == x_size` breaks the `0 <= x < size` invariant. `wrap_pos` now clamps
+   `size` → `0.0` (same torus point). Pinned by a new `wrap_pos_edge_cases` assert; the golden
+   was regenerated after this change.
+2. **Transform tests isolate forces.** `transformation_consumes_and_spawns`,
+   `transformation_quantity_requires_mutual_touch`, and `transformation_centroid_respects_the_torus`
+   now set `repel = 0.0, friction = 0.0` (same rationale as collide.toml: the life-like
+   defaults' universal repulsion pushes an exactly-touching pair apart before collide, which
+   is correct new-model behavior but obscures the transform logic the tests pin).
+3. **The interactive cadence change rides along.** This working tree also carries the
+   superseded P1/P2 plan's spiral-of-death guard (`src/render.rs`:
+   `MAX_SIM_SECS_PER_FRAME`, `accumulate_ticks`, `settle_cadence`, the time-budgeted live
+   loop — previously uncommitted). It is unchanged by this milestone and documented in
+   ARCHITECTURE.md §9; it is listed here so the scope of the uncommitted delta is explicit.
+4. **Tent boundary skip (review finding).** The pair body now returns when the f32 `sqrt`
+   rounds `d` up to exactly `max_radius` (even though `d2 < max_radius²`), so the tent's
+   boundary factor — which can round far from 0, even negative, on degenerate narrow tents —
+   never applies. Bit-identical for all shipped configs and the golden (their boundary
+   factor is exactly 0.0); the oracle mirrors the skip.
+
+### Post-review addition — random initial / emitted velocities (`initial_speed`)
+
+User request: "at the start, every particle should have a random velocity and direction; the
+same for particles emitted by a source." Implemented as a config key, **`initial_speed`**
+(default `10.0`, validated `>= 0`), used by both `Sim::new` (initial placement) and `emit`
+(spawned particles):
+
+- Every placed/spawned particle gets a **uniform random direction** and a magnitude uniform
+  in `[0, initial_speed]`. The direction is sampled by **rejection in the unit disc**
+  (draw `(dx, dy)` uniformly in `[-1, 1]²` until `0 < dx²+dy² ≤ 1`, then normalize) —
+  deliberately **not** `(cos θ, sin θ)`, because f32 trig is not bit-stable across
+  platforms and would break the "byte-identical on any machine" guarantee.
+- The seeded `Rng` is now **retained on `Sim`** so `emit` can draw (previously it was only
+  used in `Sim::new`). Draw order is fixed (position, then velocity; rejection samples
+  variable), so determinism holds. `initial_speed = 0` skips the velocity draws entirely and
+  is **byte-identical to the pre-feature code** (including placement).
+- Config migrations: `perf.toml`/`example.toml`/index.html `initial_speed = 10.0`
+  (life-like); `collide.toml`/`emit_transform.toml` `initial_speed = 0.0` (their
+  benchmark character — frictionless ballistic velocities would destroy the
+  collision/transform workloads).
+- Tests: `random_velocity_helper_magnitude_and_direction`,
+  `initial_placement_has_random_velocities`, `emission_spawns_with_random_velocity`;
+  ~26 force/transform tests now set `initial_speed = 0.0` to keep testing rest-start
+  physics in isolation. The golden was re-captured from this tree (it uses the default
+  `initial_speed = 10`, so it exercises the placement and emission Rng draws).
+- Cost: the feature is creation-time only (one `random_velocity` per placed/spawned
+  particle), so per-tick cost is unchanged. A re-bench of `perf.toml` under heavy load
+  (load avg ~14, three runs: 32.0 / 29.0 / 24.1 ms/tick) brackets the pre-feature 24.9 —
+  the spread is load, not the feature; the "After Part A" numbers above still stand.
+
+## After Part B1 — not applicable (Part B dropped, §2)
+
+There are no CPU-vs-GPU rows: the wgpu backend was removed from the tree during implementation
+(§2), so no GPU measurement was ever recorded here. The Part A numbers above are the final
+baseline for this plan.

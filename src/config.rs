@@ -92,8 +92,16 @@ struct RawConfig {
     dt: f32,
     #[serde(default = "default_particle_radius")]
     particle_radius: f32,
-    #[serde(default = "default_interaction_radius_max")]
-    interaction_radius_max: f32,
+    #[serde(default = "default_min_radius")]
+    min_radius: f32,
+    #[serde(default = "default_max_radius")]
+    max_radius: f32,
+    #[serde(default = "default_repel")]
+    repel: f32,
+    #[serde(default = "default_friction")]
+    friction: f32,
+    #[serde(default = "default_initial_speed")]
+    initial_speed: f32,
     #[serde(default = "default_force_scale")]
     force_scale: f32,
     #[serde(default = "default_workers")]
@@ -154,8 +162,20 @@ fn default_dt() -> f32 {
 fn default_particle_radius() -> f32 {
     2.0
 }
-fn default_interaction_radius_max() -> f32 {
+fn default_min_radius() -> f32 {
+    20.0
+}
+fn default_max_radius() -> f32 {
     80.0
+}
+fn default_repel() -> f32 {
+    1.0
+}
+fn default_friction() -> f32 {
+    0.5
+}
+fn default_initial_speed() -> f32 {
+    10.0
 }
 fn default_force_scale() -> f32 {
     1.0
@@ -176,11 +196,25 @@ pub struct Config {
     pub y_size: u32,
     pub dt: f32,
     pub particle_radius: f32,
-    pub interaction_radius_max: f32,
+    /// Rest distance / repulsion boundary: below this separation every pair
+    /// (regardless of attraction) is pushed apart (universal repulsion).
+    pub min_radius: f32,
+    /// Maximum reach of the force: the attraction tent is zero at `max_radius`,
+    /// independent of the attraction rule factor (Particle Life model).
+    pub max_radius: f32,
+    /// Universal short-range repulsion strength (`repel * (d/min_radius - 1)`
+    /// below `min_radius`).
+    pub repel: f32,
+    /// Per-tick velocity damping in `[0, 1]`: `v *= 1 - friction`.
+    pub friction: f32,
+    /// Max random speed given to every initially-placed and source-emitted
+    /// particle (world units per tick; random direction + magnitude in
+    /// `[0, initial_speed]`). `0` disables it (all particles start at rest).
+    pub initial_speed: f32,
     pub force_scale: f32,
     /// Force-accumulation chunk count (1..=64). Part of the determinism input
     /// tuple: changing it changes the output for configs with attraction
-    /// (see plan.md §3).
+    /// (see ARCHITECTURE.md §7).
     pub workers: u32,
     pub palette: Vec<Color>,
     /// Initial particle counts, parallel to `palette`.
@@ -273,8 +307,24 @@ impl Config {
         // 2. Finite, positive scalar parameters; 3. force_scale finite.
         let dt = positive_finite("dt", raw.dt)?;
         let particle_radius = positive_finite("particle_radius", raw.particle_radius)?;
-        let interaction_radius_max =
-            positive_finite("interaction_radius_max", raw.interaction_radius_max)?;
+        let min_radius = positive_finite("min_radius", raw.min_radius)?;
+        let max_radius = positive_finite("max_radius", raw.max_radius)?;
+        // The tent's half-range is (max_radius - min_radius) / 2: if it is
+        // zero, `inv_half_range = 2 / (max_radius - min_radius)` divides by
+        // zero. Enforce a strict ordering so the tent always has a peak.
+        if max_radius <= min_radius {
+            return Err(invalid(format!(
+                "`max_radius` must be strictly greater than `min_radius` (got max_radius = {max_radius}, min_radius = {min_radius})"
+            )));
+        }
+        let repel = non_negative_finite("repel", raw.repel)?;
+        let friction = finite("friction", raw.friction)?;
+        if !(0.0..=1.0).contains(&friction) {
+            return Err(invalid(format!(
+                "`friction` must be in [0, 1] (per-tick damping, v *= 1-friction), got {friction}"
+            )));
+        }
+        let initial_speed = non_negative_finite("initial_speed", raw.initial_speed)?;
         let force_scale = finite("force_scale", raw.force_scale)?;
 
         // 3b. Workers: the force step is chunked into this many accumulators,
@@ -412,7 +462,11 @@ impl Config {
             y_size,
             dt,
             particle_radius,
-            interaction_radius_max,
+            min_radius,
+            max_radius,
+            repel,
+            friction,
+            initial_speed,
             force_scale,
             workers,
             palette,
@@ -430,7 +484,11 @@ impl fmt::Display for Config {
         writeln!(f, "grid:            {} x {}", self.x_size, self.y_size)?;
         writeln!(f, "dt:              {}", self.dt)?;
         writeln!(f, "particle radius: {}", self.particle_radius)?;
-        writeln!(f, "interaction max: {}", self.interaction_radius_max)?;
+        writeln!(f, "min radius:      {}", self.min_radius)?;
+        writeln!(f, "max radius:      {}", self.max_radius)?;
+        writeln!(f, "repel:           {}", self.repel)?;
+        writeln!(f, "friction:        {}", self.friction)?;
+        writeln!(f, "initial speed:   {}", self.initial_speed)?;
         writeln!(f, "force scale:     {}", self.force_scale)?;
         writeln!(f, "workers:         {}", self.workers)?;
 
@@ -528,6 +586,15 @@ fn positive_finite(key: &str, v: f32) -> Result<f32, ConfigError> {
     Ok(v)
 }
 
+fn non_negative_finite(key: &str, v: f32) -> Result<f32, ConfigError> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(invalid(format!(
+            "`{key}` must be a finite number >= 0, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
 fn finite(key: &str, v: f32) -> Result<f32, ConfigError> {
     if !v.is_finite() {
         return Err(invalid(format!("`{key}` must be a finite number, got {v}")));
@@ -552,7 +619,11 @@ mod tests {
         assert_eq!(cfg.y_size, 6144);
         assert_eq!(cfg.dt, 0.1);
         assert_eq!(cfg.particle_radius, 2.0);
-        assert_eq!(cfg.interaction_radius_max, 80.0);
+        assert_eq!(cfg.min_radius, 20.0);
+        assert_eq!(cfg.max_radius, 80.0);
+        assert_eq!(cfg.repel, 1.0);
+        assert_eq!(cfg.friction, 0.5);
+        assert_eq!(cfg.initial_speed, 10.0);
         assert_eq!(cfg.force_scale, 1.0);
 
         assert_eq!(cfg.workers, 8); // example.toml omits workers -> default
@@ -604,7 +675,11 @@ color = "#ff0000"
         assert_eq!(cfg.y_size, 200);
         assert_eq!(cfg.dt, 0.1);
         assert_eq!(cfg.particle_radius, 2.0);
-        assert_eq!(cfg.interaction_radius_max, 80.0);
+        assert_eq!(cfg.min_radius, 20.0);
+        assert_eq!(cfg.max_radius, 80.0);
+        assert_eq!(cfg.repel, 1.0);
+        assert_eq!(cfg.friction, 0.5);
+        assert_eq!(cfg.initial_speed, 10.0);
         assert_eq!(cfg.force_scale, 1.0);
         assert_eq!(cfg.workers, 8); // missing key -> default
         assert_eq!(cfg.palette, vec![Color::parse("#ff0000").unwrap()]);
@@ -1031,6 +1106,88 @@ attraction = {val}
     }
 
     #[test]
+    fn radius_repel_friction_defaults_and_explicit_values() {
+        let base = "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let cfg = Config::from_toml(base).unwrap();
+        assert_eq!(cfg.min_radius, 20.0);
+        assert_eq!(cfg.max_radius, 80.0);
+        assert_eq!(cfg.repel, 1.0);
+        assert_eq!(cfg.friction, 0.5);
+        assert_eq!(cfg.initial_speed, 10.0);
+
+        let toml = "x_size = 10\ny_size = 10\nmin_radius = 5.0\nmax_radius = 30.0\nrepel = 0.0\nfriction = 1.0\ninitial_speed = 2.5\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.min_radius, 5.0);
+        assert_eq!(cfg.max_radius, 30.0);
+        assert_eq!(cfg.repel, 0.0);
+        assert_eq!(cfg.friction, 1.0);
+        assert_eq!(cfg.initial_speed, 2.5);
+    }
+
+    #[test]
+    fn negative_initial_speed_is_rejected() {
+        let toml = "x_size = 10\ny_size = 10\ninitial_speed = -1.0\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("initial_speed"));
+        // Zero disables the feature (all particles at rest) and is legal.
+        let toml0 =
+            "x_size = 10\ny_size = 10\ninitial_speed = 0.0\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert_eq!(Config::from_toml(toml0).unwrap().initial_speed, 0.0);
+    }
+
+    #[test]
+    fn max_radius_not_greater_than_min_radius_is_rejected() {
+        for (min, max) in [("20.0", "20.0"), ("20.0", "10.0"), ("20.0", "19.9999")] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\nmin_radius = {min}\nmax_radius = {max}\n\n[[particles]]\ncolor = \"#ff0000\"\n"
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for min {min} max {max}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("max_radius") && err.to_string().contains("min_radius"),
+                "error should name both keys: {err}"
+            );
+        }
+        // Strictly greater is accepted.
+        let toml = "x_size = 10\ny_size = 10\nmin_radius = 20.0\nmax_radius = 20.5\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert!(Config::from_toml(toml).is_ok());
+    }
+
+    #[test]
+    fn negative_repel_is_rejected() {
+        let toml = "x_size = 10\ny_size = 10\nrepel = -0.1\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("repel"));
+    }
+
+    #[test]
+    fn friction_out_of_range_is_rejected() {
+        for val in ["-0.1", "1.1", "2.0"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\nfriction = {val}\n\n[[particles]]\ncolor = \"#ff0000\"\n"
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for friction {val}, got {err:?}"
+            );
+            assert!(err.to_string().contains("friction"), "error: {err}");
+        }
+        // Boundaries are accepted (0 = no damping, 1 = full stop every tick).
+        for val in ["0.0", "1.0"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\nfriction = {val}\n\n[[particles]]\ncolor = \"#ff0000\"\n"
+            );
+            assert!(Config::from_toml(&toml).is_ok(), "friction {val}");
+        }
+    }
+
+    #[test]
     fn non_finite_values_rejected_via_direct_construction() {
         // The `toml` crate rejects non-finite literals at parse time, so the
         // finiteness checks are only exercisable by building RawConfig
@@ -1041,7 +1198,11 @@ attraction = {val}
             y_size: Some(10),
             dt: 0.1,
             particle_radius: 2.0,
-            interaction_radius_max: 80.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.5,
+            initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
             particles: vec![RawParticle { color, count: 1 }],

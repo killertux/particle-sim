@@ -25,6 +25,11 @@ const ZOOM_MIN: f32 = 0.01;
 const ZOOM_MAX: f32 = 200.0;
 /// Max ticks to catch up after a stall, per frame.
 const MAX_TICKS_PER_FRAME: u64 = 10_000;
+/// Wall-clock budget for simulation per rendered frame. When the owed ticks
+/// would take longer, the loop stops early and drops the excess backlog, so a
+/// heavy config at high speed slows down smoothly instead of freezing to
+/// catch up (spiral-of-death guard, ARCHITECTURE.md §9).
+const MAX_SIM_SECS_PER_FRAME: f32 = 1.0 / 60.0;
 
 /// A pan/zoom camera over the toroidal world. `zoom` is pixels per world unit;
 /// world and screen Y both point down, so the mapping is a plain scale +
@@ -96,14 +101,33 @@ fn sanitize_dt(rec_dt: f64) -> f32 {
     if dt.is_finite() && dt > 0.0 { dt } else { 1.0 }
 }
 
+/// Add this frame's owed sim (in ticks) to the cadence accumulator:
+/// `frame_time * speed / dt` (f64 so the fractional remainder survives).
+fn accumulate_ticks(acc: &mut f64, frame_time: f32, speed: f32, dt: f32) {
+    *acc += frame_time as f64 * speed as f64 / dt as f64;
+}
+
 /// How many ticks to run this frame: accumulate `frame_time * speed / dt` real
 /// seconds of simulation into `acc` (f64, so the fractional remainder survives
 /// even at extreme speeds) and return the whole ticks owed, capped at `cap`.
 fn ticks_owed(acc: &mut f64, frame_time: f32, speed: f32, dt: f32, cap: u64) -> u64 {
-    *acc += frame_time as f64 * speed as f64 / dt as f64;
+    accumulate_ticks(acc, frame_time, speed, dt);
     let n = ((*acc).floor() as u64).min(cap);
     *acc -= n as f64;
     n
+}
+
+/// Update the accumulator after running `ran` of the `owed` whole ticks this
+/// frame. If some were dropped (`ran < owed`, i.e. the time budget was hit),
+/// the un-run backlog is discarded — only the fractional remainder is kept,
+/// so normal cadence still accumulates at low speeds but debt can't spiral.
+fn settle_cadence(acc: f64, owed: f64, ran: u64) -> f64 {
+    let acc = acc - ran as f64;
+    if (ran as f64) < owed {
+        acc.fract()
+    } else {
+        acc
+    }
 }
 
 /// World-space viewport rectangle `(left, right, top, bottom)` for a camera and
@@ -278,10 +302,22 @@ pub fn run_interactive(cfg: Config, seed: u64, initial_speed: f32) {
                 break;
             }
             if !paused {
-                let n = ticks_owed(&mut acc, get_frame_time(), speed, dt, MAX_TICKS_PER_FRAME);
-                for _ in 0..n {
+                // Time-budgeted cadence (ARCHITECTURE.md §9): run at most one frame's
+                // worth of sim; when the owed ticks would take longer than
+                // `MAX_SIM_SECS_PER_FRAME`, stop early and drop the backlog
+                // (the loop checks the budget between ticks, so at least one
+                // tick always runs when owed >= 1 — the sim always progresses).
+                let frame_time = get_frame_time();
+                accumulate_ticks(&mut acc, frame_time, speed, dt);
+                let owed = acc.floor().min(MAX_TICKS_PER_FRAME as f64);
+                let start = std::time::Instant::now();
+                let mut ran = 0u64;
+                while (ran as f64) < owed && start.elapsed().as_secs_f32() < MAX_SIM_SECS_PER_FRAME
+                {
                     sim.tick();
+                    ran += 1;
                 }
+                acc = settle_cadence(acc, owed, ran);
             }
             draw_scene(
                 &view,
@@ -558,5 +594,22 @@ mod tests {
             acc > 0.0,
             "overflow beyond the cap stays in the accumulator"
         );
+    }
+
+    #[test]
+    fn settle_cadence_drops_backlog_when_budget_hit() {
+        // Budget hit: 16 whole ticks owed but only 1 ran → the 15 un-run ticks
+        // are dropped; only the fractional remainder (16.7 - 16 = 0.7) survives.
+        // (0.7 isn't exactly representable in f64 — compare within ulp noise.)
+        assert!((settle_cadence(16.7, 16.0, 1) - 0.7).abs() < 1e-14);
+        // Ran everything owed: no drop, keep the fractional remainder.
+        assert_eq!(settle_cadence(1.5, 1.0, 1), 0.5);
+        // No tick owed, nothing ran: accumulator untouched.
+        assert_eq!(settle_cadence(0.5, 0.0, 0), 0.5);
+        // Cap-excess semantics: when `owed` was clamped below `floor(acc)` and
+        // the budget was NOT hit, the excess stays (a fast machine drains it);
+        // when the budget WAS hit, the drop discards the excess too.
+        assert_eq!(settle_cadence(15000.5, 10000.0, 10000), 5000.5);
+        assert_eq!(settle_cadence(15000.5, 10000.0, 500), 0.5);
     }
 }

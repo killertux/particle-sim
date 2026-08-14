@@ -79,8 +79,12 @@ TOML scoping would otherwise attach them to that table.
 | `y_size` | int | *(required)* | Grid height in world units. |
 | `dt` | float | `0.1` | Fixed timestep (simulated time per tick). |
 | `particle_radius` | float | `2.0` | Radius used for drawing and for "touching" (collisions + transformations). |
-| `interaction_radius_max` | float | `80.0` | Max reach of an attraction rule (see below). |
-| `force_scale` | float | `1.0` | Global multiplier on all attraction forces. |
+| `min_radius` | float | `20.0` | Rest distance / repulsion boundary (see below). |
+| `max_radius` | float | `80.0` | Max reach of the force (see below). Must be `> min_radius`. |
+| `repel` | float | `1.0` | Universal short-range repulsion strength. |
+| `friction` | float | `0.5` | Per-tick velocity damping, `v *= 1 - friction` (`0..=1`). |
+| `initial_speed` | float | `10.0` | Max random speed for initially-placed and source-emitted particles (random direction + magnitude in `[0, initial_speed]`). `0` starts everything at rest. |
+| `force_scale` | float | `1.0` | Global multiplier on all forces (including the repulsion). |
 | `workers` | int | `8` | Thread chunks for the force step and collision detection (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
 
 ### `[[particles]]` — the colors
@@ -108,9 +112,19 @@ TOML scoping would otherwise attach them to that table.
 - Positive = attract, negative = repel, `0` = ignore. A pair with no rule is treated as `0`.
 - The rule is symmetric; define each pair once. If you define it twice (including the
   reversed pair), the **first** definition wins.
-- **Reach scales with strength:** a rule's cutoff radius is
-  `interaction_radius_max × |attraction|`, and within that radius the force fades linearly
-  to zero. So `0.98` acts over a long range, `0.05` only at very short range.
+- **The force is a Particle Life tent** between `min_radius` and `max_radius`: it peaks at
+  `attraction` in the middle and fades to zero at both ends, so `0.98` and `0.05` reach the
+  full `max_radius` equally (the range no longer depends on the rule's strength).
+- **Below `min_radius` every pair repels** (`repel × (d / min_radius − 1)`), regardless of
+  the attraction rule — that universal short-range repulsion is what gives particles a
+  stable rest distance instead of collapsing into a pile.
+- **`friction` damps velocity every tick** (`v *= 1 − friction`), so structures form and
+  persist instead of staying a boiling gas. Set `0` for a conservative, energy-conserving
+  system.
+- **`initial_speed` warms the start up**: every placed particle (and every particle a
+  `[[sources]]` emitter spawns) gets a random velocity — a random direction with a
+  magnitude in `[0, initial_speed]` — instead of starting from rest. Set `0` for the
+  classic "frozen grid" start.
 
 ### `[[particles-transformations]]` — the chemistry
 
@@ -134,7 +148,11 @@ y_size = 6144
 
 dt = 0.1
 particle_radius = 2.0
-interaction_radius_max = 80.0
+min_radius = 20.0
+max_radius = 80.0
+repel = 1.0
+friction = 0.5
+initial_speed = 10.0
 force_scale = 1.0
 
 [[particles]]
@@ -198,7 +216,9 @@ Each tick runs in a fixed order:
 6. **Transform** — reactions fire.
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
-multiply that cadence without changing the physics.
+multiply that cadence without changing the physics. If the machine can't keep up, the
+window runs at most 1/60 s of simulation per rendered frame and **drops the backlog**, so
+a speed beyond your machine's throughput slows down gracefully instead of freezing.
 
 ---
 
@@ -321,9 +341,10 @@ and a built-in determinism check.
   reaction-diffusion toy. Reactions are greedy and deterministic.
 - **Sources** pump particles in forever; combine with a reaction that consumes them to get
   a stable flow, or leave them to grow without bound.
-- **Tune scale.** `interaction_radius_max` and `force_scale` change texture more than the
+- **Tune scale.** `max_radius`/`min_radius` and `force_scale` change texture more than the
   attraction values do: big reach + small scale = slow, fluid motion; short reach + big
-  scale = crisp, granular clusters.
+  scale = crisp, granular clusters. `repel` sets how hard overlapping particles push apart;
+  `friction` sets how quickly motion dies (higher = calmer, more "solid").
 - **Use a seed as a save game** — any pretty pattern is reproducible by writing down the
   config + seed.
 

@@ -10,7 +10,7 @@
 //! warm-up (5 ticks) so buffers/caches settle, then times `<ticks>` ticks with
 //! `std::time::Instant` and prints `ms/tick`, `ticks/sec`, and the final
 //! particle count. The seed is fixed so runs are comparable across sessions;
-//! the force-chunk count comes from each config's `workers` key (plan.md §11
+//! the force-chunk count comes from each config's `workers` key (ARCHITECTURE.md §12
 //! Phase 0/2 baseline-and-after protocol).
 
 use std::path::PathBuf;

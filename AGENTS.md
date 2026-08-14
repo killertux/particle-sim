@@ -47,7 +47,7 @@ python3 -m http.server   # open index.html
 | `examples/bench.rs` | Benchmark harness (`bench <ticks> <config.toml>...`), fixed seed 1. |
 | `index.html` | Browser demo page. |
 | `example.toml`, `perf.toml`, `collide.toml`, `emit_transform.toml` | Demo config; benchmark workloads (force / collision / emit+transform heavy). |
-| `plan.md` | Milestone plan(s) + measured baseline/after tables (threading; collision-scaled hash + force sqrt skip + parallel collision detection). |
+| `plan.md` | Milestone plan(s) + measured baseline/after tables. |
 
 `src/render.rs` is part of the **binary**, not the library: `main.rs` declares
 `mod render;` and it `use`s the library crate as `particle_sim::…`. The library itself has
@@ -59,7 +59,9 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
 
 1. **Determinism is sacred.** Same config **including `workers`** + seed → byte-identical
    particle states at every tick, live or headless, any speed, any machine. The only
-   randomness is `Rng` (seeded `ChaCha8Rng`) used in `Sim::new` for initial placement.
+   randomness is `Rng` (seeded `ChaCha8Rng`), retained on the sim and drawn in a fixed
+   order: initial placement (position + velocity) in `Sim::new`, and the random velocity of
+   source-spawned particles in `emit`.
    - Particles live in a `Vec` in **stable id order** (ids only increase). Never reorder
      them except the documented `transform` removal.
    - Never iterate a `HashMap`/`HashSet` to decide state. Use only as a lookup keyed by
@@ -67,6 +69,11 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
    - Never use wall-clock time, thread scheduling, or OS entropy for anything that affects
      particle state. (`main.rs` uses `rand::random()` only to *pick* the seed, which is
      printed; the sim itself takes the seed as input.)
+   - **Rng draw order is part of the determinism tuple.** Adding or removing any draw
+     (e.g. the `random_velocity` rejection loop, which draws a variable number of samples)
+     changes every later trajectory for configs with `initial_speed > 0` → regenerate the
+     golden. `initial_speed = 0` configs skip the velocity draws entirely and are
+     byte-identical to the pre-feature code.
    - The force step applies **equal-and-opposite** forces and processes each unordered pair
      `(i, j)`, `j > i`, exactly once. Floating-point addition is order-sensitive, so the
      **pair iteration order must stay fixed** (see the spatial-hash tests).
@@ -147,6 +154,42 @@ only).
   interactive mode (it only means "how many ticks to simulate" for headless).
 - **The benchmark test is `#[ignore]`d** and self-contained (mirrors `perf.toml`), so it
   never depends on the working directory.
+- **The live loop is time-budgeted** (`run_interactive`): at most `MAX_SIM_SECS_PER_FRAME`
+  of sim runs per rendered frame, checked between ticks, and when the budget is hit the
+  un-run backlog is **dropped** (`settle_cadence` keeps only the fractional remainder).
+  This is the spiral-of-death guard — a heavy config at high speed slows down smoothly
+  instead of freezing. It affects only *how many* ticks run per wall-clock frame, never
+  what a tick does, so determinism is untouched.
+- **The force model is the Particle Life tent + universal repulsion** (`force_magnitude_particle_life`
+  in `sim.rs`): below `min_radius` every pair gets `repel * (d/min_radius − 1)`
+  (independent of `attraction` — an `a == 0` pair still repels when overlapping, so there
+  is **no `a == 0` sqrt-skip**); above it, the tent `A · (1 − |d − mid| · inv_half_range)`
+  is zero at `max_radius` regardless of `A`. The squared-range early-out (`d2 >= max_radius²`)
+  skips the `sqrt` at/beyond the reach, and a post-`sqrt` check skips pairs whose `d`
+  rounded up to exactly `max_radius` (the tent's boundary factor can round far from 0 on
+  degenerate narrow tents). Changing this arithmetic changes every force → the canonical
+  trajectory shifts → **regenerate the `workers_1_is_bit_identical_to_prerefactor`
+  golden** (and update its provenance comment).
+- **Friction lives in `integrate`** — `v *= 1 − friction` *before* `pos += v · dt`
+  (matching Particle Life). Per-particle and order-independent, so `par_iter_mut` stays
+  bit-identical to serial. `friction` validates to `[0, 1]`; `0` disables damping.
+- **`interaction_radius_max` is renamed `max_radius`** and joined by `min_radius`,
+  `repel`, `friction` (defaults 20/80/1/0.5). The range is now **decoupled from the
+  attraction factor**; `max_radius > min_radius` strictly (the tent's half-range must be
+  non-zero). The old key no longer parses (`deny_unknown_fields`).
+- **`wrap_pos` clamps `rem_euclid`'s rounding**: a true remainder within half an ulp below
+  `size` can round up to exactly `size`, breaking `0 <= x < size`; the clamp maps `size` →
+  `0.0` (same torus point). The Particle Life model makes this reachable (toroidal
+  transform centroids), so don't "simplify" `wrap_pos` back to a bare `rem_euclid`.
+- **`initial_speed` gives every placed and source-emitted particle a random velocity**
+  (`random_velocity` in `sim.rs`): a uniform random direction sampled by **rejection in the
+  unit disc** (`(dx, dy)` until `0 < dx²+dy² ≤ 1`, then normalize) plus a magnitude uniform
+  in `[0, initial_speed]` — deliberately *not* `(cos θ, sin θ)`, because f32 trig isn't
+  bit-stable across platforms and would break the cross-machine guarantee. `initial_speed =
+  0` (defaults to 10) returns zero **without consuming the Rng**, so such configs are
+  byte-identical to the pre-feature code; with `initial_speed > 0` the draw order (including
+  the rejection loop's variable sample count) is part of the trajectory → changing any of it
+  means regenerating the golden.
 
 ## Testing
 
