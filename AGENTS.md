@@ -38,7 +38,7 @@ python3 -m http.server   # open index.html
 |---|---|
 | `src/lib.rs` | Re-exports `config`, `recording`, `rng`, `sim`. |
 | `src/config.rs` | TOML → validated `Config` (serde + toml). Private `Raw*` serde structs → `Config::resolve`. |
-| `src/sim.rs` | `Sim` + `Particle`, the `tick()` pipeline, physics helpers, `SpatialHash`. |
+| `src/sim.rs` | `Sim` + `Particle`, the `tick()` pipeline, physics helpers, `SpatialHash` (two instances: force-sized + touch-sized). |
 | `src/recording.rs` | `PTS1` binary `Recording` write/read. |
 | `src/rng.rs` | `Rng(ChaCha8Rng)` seeded wrapper. |
 | `src/main.rs` | clap CLI (`run`/`play`) + dispatch. `mod render;`. |
@@ -47,7 +47,7 @@ python3 -m http.server   # open index.html
 | `examples/bench.rs` | Benchmark harness (`bench <ticks> <config.toml>...`), fixed seed 1. |
 | `index.html` | Browser demo page. |
 | `example.toml`, `perf.toml`, `collide.toml`, `emit_transform.toml` | Demo config; benchmark workloads (force / collision / emit+transform heavy). |
-| `plan.md` | Multi-threading milestone plan + measured baseline/after tables. |
+| `plan.md` | Milestone plan(s) + measured baseline/after tables (threading; collision-scaled hash + force sqrt skip + parallel collision detection). |
 
 `src/render.rs` is part of the **binary**, not the library: `main.rs` declares
 `mod render;` and it `use`s the library crate as `particle_sim::…`. The library itself has
@@ -82,11 +82,20 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
    - `W` must come from `cfg.workers` — **never** from rayon's auto-split
      (`par_iter`/`par_chunks` over an accumulator), `num_cpus`, or the pool size. Auto-split
      would size the split to the machine and reintroduce machine dependence.
-   - **`workers = 1` must stay bit-identical to the pre-threading loop**
+   - **`workers = 1` must stay bit-identical to the canonical serial decomposition**
      (`workers_1_is_bit_identical_to_prerefactor` pins the golden state). One chunk, one
      buffer, no fold.
    - `integrate`/`wrap` may use `par_iter_mut` (per-particle, order-independent); `emit`,
-     `collide`, `transform`, and the spatial-hash rebuild stay serial.
+     `transform`, and the spatial-hash rebuild stay serial. `collide` is split: **detection
+     runs over the same chunks** (each chunk appends the touching pairs whose smaller index
+     is in its range to its **own** buffer) and **resolution stays serial, iterating the
+     buffers in chunk order** — chunk-order iteration reproduces the serial scan's pair
+     sequence exactly (`collision_detection_parallel_equals_serial` pins it).
+   - **Collision uses its own touch-sized spatial hash** (`collide_hash`, cell =
+     `max(2·particle_radius, max(x_size, y_size) / 512)`); forces keeps the
+     interaction-radius-sized `hash` (`cell_size()`). Never scan the force hash for
+     collisions — its cell is ~20× too big on force-heavy configs; keep the two grids
+     separate so neither reallocates when the other's cell size differs.
    - Changing `workers` changes the output for configs with attraction (f32 addition is
      non-associative); it is part of the determinism tuple. Configs without attraction are
      unaffected.

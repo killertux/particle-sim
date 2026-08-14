@@ -6,11 +6,13 @@
 //! so a given config + seed reproduces byte-identical states. The module is
 //! renderer- and I/O-free so the recording and rendering front-ends reuse it as-is.
 //!
-//! The force step is parallelized with rayon by splitting the outer index range
-//! into `cfg.workers` contiguous chunks, each writing a disjoint accumulator,
-//! then folding the chunk buffers in fixed chunk order (see plan.md §4). The
-//! parallel and serial executions of the same chunks are bit-identical, so the
-//! result never depends on rayon's pool size or scheduling — only on `workers`.
+//! The force step and collision detection are parallelized with rayon by
+//! splitting the outer index range into `cfg.workers` contiguous chunks, each
+//! writing a disjoint buffer, then combining the chunk buffers in fixed chunk
+//! order (forces: serial fold; collision: serial resolution; see plan.md §2).
+//! The parallel and serial executions of the same chunks are bit-identical, so
+//! the result never depends on rayon's pool size or scheduling — only on
+//! `workers`.
 
 use crate::config::Config;
 use crate::rng::Rng;
@@ -43,10 +45,23 @@ pub struct Sim {
     /// Reused per-tick force accumulators, one per worker chunk (no fresh
     /// `Vec` per tick). `accs[0]` holds the folded result after each tick.
     force_accs: Vec<Vec<(f32, f32)>>,
-    /// Reused collision-pair buffer (no fresh `Vec` per tick).
-    collide_pairs: Vec<(usize, usize)>,
-    /// Reused flat spatial hash for the force and collide steps.
+    /// Reused collision-pair buffers, one per worker chunk (no fresh `Vec` per
+    /// tick). Detection fills each chunk's buffer with the touching pairs whose
+    /// smaller index lies in that chunk; resolution then iterates the buffers
+    /// in chunk order (plan.md §5).
+    collide_pair_bufs: Vec<Vec<(usize, usize)>>,
+    /// Per-color-pair force cutoffs (`interaction_radius_max * |attraction|`),
+    /// flat row-major over the square attraction matrix. Precomputed once in
+    /// `Sim::new` so the hot force loop never re-multiplies, and the pair body
+    /// can skip the `sqrt` entirely for guaranteed-zero pairs.
+    force_cutoff: Vec<f32>,
+    /// Reused flat spatial hash for the force step (cell size =
+    /// interaction-radius-sized, via [`Sim::cell_size`]).
     hash: SpatialHash,
+    /// Reused collision-sized spatial hash (cell size = touch distance, capped
+    /// via [`Sim::collide_cell_size`]). Separate from `hash` so a tick never
+    /// reallocates either grid when the two cell sizes differ (plan.md §4).
+    collide_hash: SpatialHash,
 }
 
 impl Sim {
@@ -80,6 +95,16 @@ impl Sim {
         }
         let source_acc = vec![0.0; cfg.sources.len()];
         let workers = cfg.workers as usize;
+        // Per-color-pair force cutoff, computed once (plan.md §3.2): this is
+        // exactly the `interaction_radius_max * |attraction|` the old
+        // `force_magnitude` recomputed per pair, so it changes no value.
+        let p = cfg.palette.len();
+        let mut force_cutoff = Vec::with_capacity(p * p);
+        for a in 0..p {
+            for b in 0..p {
+                force_cutoff.push(cfg.interaction_radius_max * cfg.attraction[a][b].abs());
+            }
+        }
         Sim {
             cfg,
             particles,
@@ -87,8 +112,10 @@ impl Sim {
             tick: 0,
             next_id,
             force_accs: vec![Vec::new(); workers],
-            collide_pairs: Vec::new(),
+            collide_pair_bufs: vec![Vec::new(); workers],
+            force_cutoff,
             hash: SpatialHash::default(),
+            collide_hash: SpatialHash::default(),
         }
     }
 
@@ -179,7 +206,6 @@ impl Sim {
         }
         let w = self.cfg.workers as usize;
         let dt = self.cfg.dt;
-        let rmax = self.cfg.interaction_radius_max;
         let force_scale = self.cfg.force_scale;
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
@@ -197,14 +223,7 @@ impl Sim {
         // rayon pool size. Chunk boundaries partition [0, n). The math runs in
         // u64 so it cannot overflow on 32-bit targets (usize = u32 on wasm32)
         // at extreme particle counts.
-        let n_u = n as u64;
-        let w_u = w as u64;
-        let chunks: Vec<(usize, usize)> = (0..w)
-            .map(|k| {
-                let k_u = k as u64;
-                ((k_u * n_u / w_u) as usize, ((k_u + 1) * n_u / w_u) as usize)
-            })
-            .collect();
+        let chunks = chunk_bounds(n, w);
 
         // Disjoint field borrows: each chunk gets its own accumulator, so the
         // parallel region shares no mutable float state.
@@ -212,9 +231,9 @@ impl Sim {
             particles: &self.particles,
             hash: &self.hash,
             attraction: &self.cfg.attraction,
+            cutoff: &self.force_cutoff,
             x_size,
             y_size,
-            rmax,
             force_scale,
         };
         let accs = &mut self.force_accs;
@@ -269,49 +288,79 @@ impl Sim {
 
     /// Tick step 5 — collide: for each touching pair, zero both velocities and
     /// separate them along the line between centers so they no longer overlap.
+    ///
+    /// Detection (the expensive part on collision-heavy workloads) runs
+    /// parallel over the same `workers` chunks as [`Sim::forces`]: chunk `k`
+    /// scans outer indices `i ∈ [lo_k, hi_k)` on the touch-sized
+    /// `collide_hash` and pushes touching pairs into its own buffer. The
+    /// buffers are then resolved **serially in chunk order**, which reproduces
+    /// the exact pair sequence of a single serial scan (each pair is assigned
+    /// to the chunk of its smaller index, and `for_each_pair` iterates `i`
+    /// ascending) — so parallelism never changes the physics (plan.md §5).
     fn collide(&mut self) {
         let touch = touch_distance(self.cfg.particle_radius);
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
-        let cell = self.cell_size();
+        let cell = self.collide_cell_size();
 
-        // Collect touching pairs first (the hash borrows positions immutably);
-        // the pair buffer is reused across ticks.
-        self.collide_pairs.clear();
-        {
-            let particles = &self.particles;
-            let pairs = &mut self.collide_pairs;
-            self.hash
-                .rebuild(particles, self.cfg.x_size, self.cfg.y_size, cell);
-            self.hash.for_each_pair(particles, |i, j| {
-                let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
-                let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
-                if dx * dx + dy * dy <= touch * touch {
-                    pairs.push((i, j));
-                }
-            });
+        // Rebuild the touch-sized hash and reset the per-chunk pair buffers.
+        // Collision uses its own hash (plan.md §4): the force hash's cell is
+        // sized for the force cutoff and would walk ~20× too many pairs here.
+        for buf in &mut self.collide_pair_bufs {
+            buf.clear();
         }
+        self.collide_hash
+            .rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
 
-        for &(i, j) in &self.collide_pairs {
-            let dx = wrap_delta(self.particles[j].x - self.particles[i].x, x_size);
-            let dy = wrap_delta(self.particles[j].y - self.particles[i].y, y_size);
-            let d2 = dx * dx + dy * dy;
-            // Both velocities go to zero: they are touching.
-            self.particles[i].vx = 0.0;
-            self.particles[i].vy = 0.0;
-            self.particles[j].vx = 0.0;
-            self.particles[j].vy = 0.0;
-            let (nx, ny, overlap) = if d2 == 0.0 {
-                // Coincident centers: no defined line; separate along +x.
-                (1.0f32, 0.0f32, touch)
-            } else {
-                let d = d2.sqrt();
-                (dx / d, dy / d, touch - d)
-            };
-            self.particles[i].x -= nx * overlap * 0.5;
-            self.particles[i].y -= ny * overlap * 0.5;
-            self.particles[j].x += nx * overlap * 0.5;
-            self.particles[j].y += ny * overlap * 0.5;
+        // Detection: fill the per-chunk buffers in parallel. `w` comes from
+        // the config, never from rayon's pool size.
+        let w = self.cfg.workers as usize;
+        let chunks = chunk_bounds(self.particles.len(), w);
+        let (particles, hash, bufs) = (
+            &self.particles,
+            &self.collide_hash,
+            &mut self.collide_pair_bufs,
+        );
+        rayon::scope(|s| {
+            for (k, buf) in bufs.iter_mut().enumerate() {
+                let (lo, hi) = chunks[k];
+                s.spawn(move |_| {
+                    hash.for_each_pair_in_range(particles, lo, hi, |i, j| {
+                        let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
+                        let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
+                        if dx * dx + dy * dy <= touch * touch {
+                            buf.push((i, j));
+                        }
+                    });
+                });
+            }
+        });
+
+        // Resolution: serial, in chunk order (identical to a serial scan's
+        // pair sequence). "Stop + separate" mutates shared particles and is
+        // order-sensitive, so it must stay serial.
+        for buf in &self.collide_pair_bufs {
+            for &(i, j) in buf {
+                let dx = wrap_delta(self.particles[j].x - self.particles[i].x, x_size);
+                let dy = wrap_delta(self.particles[j].y - self.particles[i].y, y_size);
+                let d2 = dx * dx + dy * dy;
+                // Both velocities go to zero: they are touching.
+                self.particles[i].vx = 0.0;
+                self.particles[i].vy = 0.0;
+                self.particles[j].vx = 0.0;
+                self.particles[j].vy = 0.0;
+                let (nx, ny, overlap) = if d2 == 0.0 {
+                    // Coincident centers: no defined line; separate along +x.
+                    (1.0f32, 0.0f32, touch)
+                } else {
+                    let d = d2.sqrt();
+                    (dx / d, dy / d, touch - d)
+                };
+                self.particles[i].x -= nx * overlap * 0.5;
+                self.particles[i].y -= ny * overlap * 0.5;
+                self.particles[j].x += nx * overlap * 0.5;
+                self.particles[j].y += ny * overlap * 0.5;
+            }
         }
 
         // Re-wrap after separation.
@@ -403,12 +452,25 @@ impl Sim {
         }
     }
 
-    /// Cell size for the spatial hash: covers both the largest force cutoff
-    /// and the touch distance.
+    /// Cell size for the force spatial hash: covers the largest force cutoff.
+    /// The `2 * particle_radius` term is retained unchanged from before the
+    /// collision hash existed, so the force hash grid — and therefore the force
+    /// pair order — is bit-identical to the pre-A code for every config (plan.md
+    /// §4.3: A changes only the *collision* enumeration order).
     fn cell_size(&self) -> f32 {
         self.cfg
             .interaction_radius_max
             .max(2.0 * self.cfg.particle_radius)
+    }
+
+    /// Cell size for the collision spatial hash: the touch distance, capped so
+    /// the counting-sort prefix-sum stays cheap even on large sparse worlds
+    /// (`<= 512` cells/axis → `<= ~262k` cells). `cell >= touch` keeps the 3×3
+    /// block complete for every touching pair (plan.md §4.2).
+    fn collide_cell_size(&self) -> f32 {
+        let touch = touch_distance(self.cfg.particle_radius);
+        let cap = (self.cfg.x_size.max(self.cfg.y_size)) as f32 / 512.0;
+        touch.max(cap)
     }
 }
 
@@ -434,18 +496,13 @@ pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
 
 /// Signed force magnitude along the line i→j (positive = toward j).
 ///
-/// `cutoff = interaction_radius_max * |attraction|`; strength falls off
-/// linearly to 0 at the cutoff (ARCHITECTURE.md §5 "Force rule").
-pub(crate) fn force_magnitude(
-    attraction: f32,
-    d: f32,
-    interaction_radius_max: f32,
-    force_scale: f32,
-) -> f32 {
+/// `cutoff = interaction_radius_max * |attraction|` (precomputed once in
+/// [`Sim::new`]); strength falls off linearly to 0 at the cutoff
+/// (ARCHITECTURE.md §5 "Force rule").
+pub(crate) fn force_magnitude(attraction: f32, d: f32, cutoff: f32, force_scale: f32) -> f32 {
     if attraction == 0.0 {
         return 0.0;
     }
-    let cutoff = interaction_radius_max * attraction.abs();
     if d >= cutoff {
         0.0
     } else {
@@ -458,19 +515,37 @@ pub(crate) fn touch_distance(particle_radius: f32) -> f32 {
     2.0 * particle_radius
 }
 
+/// Partition `[0, n)` into `w` contiguous index chunks: chunk `k` owns
+/// `i ∈ [k*n/w, (k+1)*n/w)` (the same partition used by the force step and by
+/// collision detection, plan.md §5.2). The math runs in `u64` so it cannot
+/// overflow on 32-bit targets at extreme particle counts; `w >= 1` is ensured
+/// by [`Sim::new`]'s clamp.
+fn chunk_bounds(n: usize, w: usize) -> Vec<(usize, usize)> {
+    let (n_u, w_u) = (n as u64, w as u64);
+    (0..w)
+        .map(|k| {
+            let k_u = k as u64;
+            ((k_u * n_u / w_u) as usize, ((k_u + 1) * n_u / w_u) as usize)
+        })
+        .collect()
+}
+
 /// Read-only inputs shared by every force chunk in one tick: the particles,
-/// the rebuilt spatial hash, the attraction matrix, and the scalar physics
-/// parameters. One context is built per tick and borrowed (disjointly from the
-/// chunk accumulators) by all spawned tasks, so each chunk runs the identical
-/// body via [`ForceContext::accumulate_chunk`].
+/// the rebuilt spatial hash, the attraction matrix, the precomputed per-color-
+/// pair cutoffs, and the scalar physics parameters. One context is built per
+/// tick and borrowed (disjointly from the chunk accumulators) by all spawned
+/// tasks, so each chunk runs the identical body via
+/// [`ForceContext::accumulate_chunk`].
 #[derive(Clone, Copy)]
 struct ForceContext<'a> {
     particles: &'a [Particle],
     hash: &'a SpatialHash,
     attraction: &'a [Vec<f32>],
+    /// Flat per-color-pair cutoff, row-major over the square attraction
+    /// matrix: `force_cutoff[ci * palette_len + cj]` (plan.md §3).
+    cutoff: &'a [f32],
     x_size: f32,
     y_size: f32,
-    rmax: f32,
     force_scale: f32,
 }
 
@@ -482,23 +557,34 @@ impl ForceContext<'_> {
     ///
     /// The per-pair body is exactly the canonical serial body — same
     /// `wrap_delta`, distance, attraction lookup, magnitude, and
-    /// equal-and-opposite updates.
+    /// equal-and-opposite updates. The `sqrt` is skipped for pairs whose
+    /// magnitude is guaranteed to be zero (`a == 0.0`, or beyond the cutoff),
+    /// which changes no accumulator value (plan.md §3.3).
     fn accumulate_chunk(&self, acc: &mut [(f32, f32)], lo: usize, hi: usize) {
         acc.fill((0.0, 0.0));
+        let p = self.attraction.len();
         self.hash
             .for_each_pair_in_range(self.particles, lo, hi, |i, j| {
                 let dx = wrap_delta(self.particles[j].x - self.particles[i].x, self.x_size);
                 let dy = wrap_delta(self.particles[j].y - self.particles[i].y, self.y_size);
                 let d2 = dx * dx + dy * dy;
+                let ci = self.particles[i].color_index as usize;
+                let cj = self.particles[j].color_index as usize;
+                let a = self.attraction[ci][cj];
+                if a == 0.0 {
+                    return; // exact: magnitude would be 0.0 — skip the sqrt
+                }
                 if d2 == 0.0 {
                     return; // coincident particles: no direction, no force
                 }
+                let c = self.cutoff[ci * p + cj];
                 let d = d2.sqrt();
-                let a = self.attraction[self.particles[i].color_index as usize]
-                    [self.particles[j].color_index as usize];
-                let m = force_magnitude(a, d, self.rmax, self.force_scale);
+                if d >= c {
+                    return; // beyond the cutoff — magnitude is 0.0
+                }
+                let m = force_magnitude(a, d, c, self.force_scale);
                 if m == 0.0 {
-                    return;
+                    return; // covers force_scale == 0.0
                 }
                 let inv = 1.0 / d;
                 let (ux, uy) = (dx * inv, dy * inv);
@@ -614,6 +700,10 @@ impl SpatialHash {
     ///
     /// The 3×3 modular neighbor scan is duplicate-free only when `nx >= 3`
     /// and `ny >= 3`; on smaller grids it falls back to an O(n²) pair scan.
+    ///
+    /// Production code (forces, collide) always uses the range variant so it
+    /// can run chunked in parallel; this whole-range convenience is test-only.
+    #[cfg(test)]
     fn for_each_pair<'a>(&'a self, particles: &'a [Particle], f: impl FnMut(usize, usize)) {
         self.for_each_pair_in_range(particles, 0, particles.len(), f);
     }
@@ -699,17 +789,17 @@ mod tests {
 
     #[test]
     fn force_magnitude_cases() {
-        // attraction 0 -> no force
-        assert_eq!(force_magnitude(0.0, 10.0, 80.0, 1.0), 0.0);
-        // d >= cutoff -> no force
-        assert_eq!(force_magnitude(0.5, 40.0, 80.0, 1.0), 0.0);
-        assert_eq!(force_magnitude(0.5, 41.0, 80.0, 1.0), 0.0);
+        // attraction 0 -> no force (cutoff 80 * |0| = 0; never consulted)
+        assert_eq!(force_magnitude(0.0, 10.0, 0.0, 1.0), 0.0);
+        // d >= cutoff -> no force (cutoff = 80 * 0.5 = 40)
+        assert_eq!(force_magnitude(0.5, 40.0, 40.0, 1.0), 0.0);
+        assert_eq!(force_magnitude(0.5, 41.0, 40.0, 1.0), 0.0);
         // hand-computed: 0.5 * 1.0 * (1 - 20/40) = 0.25
-        assert_eq!(force_magnitude(0.5, 20.0, 80.0, 1.0), 0.25);
+        assert_eq!(force_magnitude(0.5, 20.0, 40.0, 1.0), 0.25);
         // repulsion is negative
-        assert_eq!(force_magnitude(-0.5, 20.0, 80.0, 1.0), -0.25);
+        assert_eq!(force_magnitude(-0.5, 20.0, 40.0, 1.0), -0.25);
         // force_scale scales linearly
-        assert_eq!(force_magnitude(0.5, 20.0, 80.0, 2.0), 0.5);
+        assert_eq!(force_magnitude(0.5, 20.0, 40.0, 2.0), 0.5);
     }
 
     // --- initial placement -------------------------------------------------
@@ -1378,17 +1468,85 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "profiling; run with cargo test --release -- --ignored profile_phase_breakdown --nocapture"]
+    fn profile_phase_breakdown() {
+        // Times each tick phase separately for the 100k-particle perf config
+        // (mirrors perf.toml). The release build inlines the phases into
+        // Sim::tick, so a sampling profiler can't split them; calling the
+        // private phase methods directly here gives exact per-phase cost.
+        let cfg = test_config(
+            "x_size = 6144\ny_size = 6144\ndt = 0.1\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+             [[particles]]\ncolor = \"#1908ab\"\ncount = 40000\n\n\
+             [[particles]]\ncolor = \"#458ee7\"\ncount = 40000\n\n\
+             [[particles]]\ncolor = \"#b0fb65\"\ncount = 20000\n\n\
+             [[particles-attraction]]\nparticle_a = \"#1908ab\"\nparticle_b = \"#b0fb65\"\nattraction = 0.98\n\n\
+             [[particles-attraction]]\nparticle_a = \"#1908ab\"\nparticle_b = \"#458ee7\"\nattraction = -0.5\n\n\
+             [[particles-attraction]]\nparticle_a = \"#458ee7\"\nparticle_b = \"#b0fb65\"\nattraction = 0.3\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        for _ in 0..5 {
+            sim.tick(); // warm-up: buffers + rayon pool settle
+        }
+        let ticks = 60u64;
+        let mut acc = [0.0f64; 6];
+        let names = [
+            "emit",
+            "forces",
+            "integrate",
+            "wrap",
+            "collide",
+            "transform",
+        ];
+        for _ in 0..ticks {
+            let mut t = std::time::Instant::now();
+            sim.emit();
+            acc[0] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+            sim.forces();
+            acc[1] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+            sim.integrate();
+            acc[2] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+            sim.wrap_all();
+            acc[3] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+            sim.collide();
+            acc[4] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+            sim.transform();
+            acc[5] += t.elapsed().as_secs_f64();
+        }
+        let total: f64 = acc.iter().sum();
+        println!(
+            "phase breakdown (perf.toml, {} particles, {} ticks):",
+            sim.particles().len(),
+            ticks
+        );
+        for (name, &secs) in names.iter().zip(&acc) {
+            println!(
+                "  {name:10} {:>8.3} ms/tick  ({:4.1}%)",
+                secs / ticks as f64 * 1e3,
+                secs / total * 100.0,
+            );
+        }
+        println!("  total      {:>8.3} ms/tick", total / ticks as f64 * 1e3);
+    }
+
     // --- deterministic multithreading (rayon) ------------------------------
 
     #[test]
     fn workers_1_is_bit_identical_to_prerefactor() {
-        // Golden anchor (plan.md §10.1): the exact post-10-tick state of the
-        // same_seed_is_deterministic config (sources + attraction + transform),
-        // seed 12345, captured from the pre-parallelization code at commit
-        // 66158cc (the last commit before this milestone's working tree). A
-        // config with `workers = 1` must reproduce it byte-for-byte — that
-        // special case IS the canonical serial decomposition (one chunk
-        // [0, n), one buffer).
+        // Golden anchor (plan.md §4.3/§8.2): the exact post-10-tick state of
+        // the same_seed_is_deterministic config (sources + attraction +
+        // transform), seed 12345. The constant was originally captured from the
+        // pre-parallelization code at commit 66158cc; the collision-sized hash
+        // (plan.md §4) changed the canonical collision resolution order, so it
+        // was re-captured from the post-A working tree (commit ae97c68 +
+        // this milestone's changes). A config with `workers = 1` must reproduce
+        // it byte-for-byte — that special case IS the canonical serial
+        // decomposition (one chunk [0, n), one buffer).
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -1401,81 +1559,81 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (10, 0, 81.24998, 3.3661985, -1.81115, 0.6886148),
-            (11, 0, 44.331707, 60.43213, -1.1060147, -2.1437929),
-            (12, 0, 27.398561, 6.672412, 0.9305978, 0.91987014),
-            (13, 0, 79.17217, 29.710907, 0.0, 0.0),
-            (14, 0, 58.383884, 62.69855, -1.976721, -0.79348063),
-            (15, 0, 52.940422, 22.069742, -0.9878837, -0.09247281),
-            (16, 0, 78.82049, 24.05064, -0.8739466, -0.012568498),
-            (17, 0, 16.199532, 70.148705, 1.9753952, -0.87831295),
-            (18, 0, 66.670135, 65.606155, -1.3660275, -0.20575781),
-            (19, 0, 64.88113, 38.96453, -2.3040109, -1.1543862),
-            (20, 0, 20.5236, 44.73373, 2.8927712, -0.58055884),
-            (21, 0, 37.090782, 15.412263, 0.8512617, 0.6375872),
-            (22, 0, 14.046839, 13.822668, 1.3094335, 1.317625),
-            (23, 0, 60.045982, 98.85262, 0.0, 0.0),
-            (24, 0, 90.54342, 52.07739, 0.039034177, -1.0109816),
-            (25, 0, 13.910523, 19.168652, 0.0, 0.0),
-            (26, 0, 3.732201, 60.648342, 1.7983922, -0.9745582),
-            (27, 0, 59.32368, 80.379875, -1.0146482, 0.85894144),
-            (28, 0, 61.61994, 95.17772, 0.0, 0.0),
-            (29, 0, 5.628553, 71.511734, 1.472319, -0.5603363),
-            (30, 1, 56.267513, 43.235016, 0.0, 0.0),
-            (31, 1, 32.98186, 36.473785, 3.2246935, 1.242409),
-            (32, 1, 6.5959682, 4.4862933, 0.56516355, 1.277704),
-            (33, 1, 43.629585, 54.471992, 0.0, 0.0),
-            (34, 1, 13.8124, 57.18682, 1.499109, -0.89043653),
-            (35, 1, 99.57303, 27.387257, 0.035262533, 0.64427376),
-            (36, 1, 40.46431, 48.654697, 0.0, 0.0),
-            (37, 1, 28.825663, 24.476116, 1.97745, 1.6102349),
-            (38, 1, 76.85898, 33.594997, -2.5231943, 0.5751778),
-            (39, 1, 20.166824, 79.63259, 1.13869, -1.488675),
-            (40, 1, 36.41648, 9.082967, 1.2490842, 2.3163385),
-            (41, 1, 80.4337, 80.92201, -1.793496, -1.0443135),
-            (42, 1, 14.5706215, 23.113808, 0.0, 0.0),
-            (43, 1, 47.80847, 42.755974, 0.0, 0.0),
-            (44, 1, 35.32258, 62.250774, 3.5217335, -2.6877565),
-            (45, 1, 76.622154, 62.116005, -3.2706828, -1.5157119),
-            (46, 1, 23.33738, 7.140887, 0.6177852, 0.86851263),
-            (47, 1, 65.604126, 95.53308, 0.0, 0.0),
-            (48, 1, 65.417274, 2.2876725, -1.4656556, 0.5429627),
-            (49, 1, 49.12736, 96.90345, 0.93530035, 0.073660105),
-            (50, 1, 50.696053, 11.564507, -0.047058515, 2.0866854),
-            (51, 1, 22.991146, 82.700455, 1.2255735, -1.164222),
-            (52, 1, 28.576183, 47.889843, 3.2148516, -0.4833409),
-            (53, 1, 93.77878, 28.002188, -0.92196953, 0.76822716),
-            (54, 1, 43.90406, 45.403233, 0.0, 0.0),
-            (55, 1, 82.7937, 28.012527, 0.0, 0.0),
-            (56, 1, 24.421087, 48.347263, 2.727394, -0.75772494),
-            (57, 1, 79.78753, 85.02584, -1.6552465, -0.6981824),
-            (58, 1, 49.399456, 31.928642, 0.370196, 3.2404046),
-            (59, 1, 64.34697, 12.439375, -1.1286784, 1.7859874),
-            (60, 0, 56.75396, 52.482628, 0.0, 0.0),
-            (61, 1, 66.309425, 7.8971615, -1.1481428, 1.1873918),
-            (62, 0, 43.39728, 49.020145, 0.0, 0.0),
-            (63, 0, 56.469414, 47.041332, 0.0, 0.0),
-            (64, 1, 47.041813, 4.9779363, 0.44420663, 1.6232789),
-            (65, 0, 48.803978, 55.801453, 0.0, 0.0),
-            (66, 1, 41.49243, 78.146126, 1.4222428, -2.3553638),
-            (67, 0, 51.466732, 44.800594, 0.0, 0.0),
-            (68, 0, 46.554195, 53.540604, 0.0, 0.0),
-            (69, 1, 22.940596, 33.656773, 1.8029222, 0.9102307),
-            (70, 0, 53.17978, 47.626263, 0.0, 0.0),
-            (71, 1, 41.644985, 9.4336815, 0.33313626, 1.4971949),
-            (72, 0, 46.805416, 46.3185, 0.0, 0.0),
-            (73, 0, 51.914215, 54.83128, 0.0, 0.0),
-            (74, 1, 65.67559, 17.736572, -0.6562738, 1.3456228),
-            (75, 0, 46.346348, 49.15967, 0.0, 0.0),
-            (76, 1, 54.40421, 70.96539, -0.09834947, -1.8258479),
-            (77, 0, 54.10582, 51.055813, 0.0, 0.0),
-            (78, 0, 49.780838, 46.59162, 0.0, 0.0),
-            (79, 1, 3.8662248, 36.864784, 0.2594174, 0.09842816),
-            (80, 0, 48.871933, 53.766296, 0.0, 0.0),
-            (81, 1, 50.872395, 38.452694, -0.009173512, 0.72456974),
-            (82, 0, 52.550682, 49.068104, 0.0, 0.0),
-            (83, 0, 48.98522, 50.881245, 0.0, 0.0),
-            (84, 1, 38.30722, 31.173252, 0.0, 0.0),
+            (10, 0, 81.25017, 3.3658133, -1.8103162, 0.68712425),
+            (11, 0, 44.329113, 60.432194, -1.1110337, -2.1436787),
+            (12, 0, 27.399023, 6.6741076, 0.9317629, 0.925211),
+            (13, 0, 79.17216, 29.710678, 0.0, 0.0),
+            (14, 0, 58.383907, 62.699287, -1.977544, -0.7913189),
+            (15, 0, 52.93795, 22.06998, -0.99594355, -0.09239743),
+            (16, 0, 78.82062, 24.049765, -0.8730619, -0.015461771),
+            (17, 0, 16.199469, 70.14755, 1.9752666, -0.8822909),
+            (18, 0, 66.670906, 65.60713, -1.3640554, -0.20252031),
+            (19, 0, 64.881165, 38.962162, -2.3032038, -1.1614609),
+            (20, 0, 20.525661, 44.732677, 2.8997676, -0.58392966),
+            (21, 0, 37.090324, 15.414115, 0.8491633, 0.6433935),
+            (22, 0, 14.048136, 13.824148, 1.3134536, 1.3224779),
+            (23, 0, 60.04553, 98.8531, 0.0, 0.0),
+            (24, 0, 90.54493, 52.077538, 0.043991096, -1.010262),
+            (25, 0, 13.910896, 19.168568, 0.0, 0.0),
+            (26, 0, 3.7331393, 60.64767, 1.8017418, -0.9769581),
+            (27, 0, 59.323906, 80.38119, -1.0139583, 0.86281806),
+            (28, 0, 61.62018, 95.17854, 0.0, 0.0),
+            (29, 0, 5.6288157, 71.5111, 1.4733708, -0.5626599),
+            (30, 1, 56.300823, 42.944508, 0.0, 0.0),
+            (31, 1, 32.981205, 36.4717, 3.2222297, 1.2331682),
+            (32, 1, 6.5959673, 4.486294, 0.5651564, 1.2777108),
+            (33, 1, 43.937984, 54.28887, 0.0, 0.0),
+            (34, 1, 13.810818, 57.1875, 1.4938676, -0.8868565),
+            (35, 1, 99.57129, 27.385986, 0.024779255, 0.6395629),
+            (36, 1, 40.784546, 49.267902, 0.0, 0.0),
+            (37, 1, 28.824999, 24.474457, 1.9760754, 1.6034771),
+            (38, 1, 76.85958, 33.596207, -2.522944, 0.57770973),
+            (39, 1, 20.16691, 79.633575, 1.1394955, -1.4851037),
+            (40, 1, 36.416145, 9.081554, 1.2491933, 2.3115652),
+            (41, 1, 80.43231, 80.92068, -1.7980356, -1.0479445),
+            (42, 1, 14.570277, 23.113844, 0.0, 0.0),
+            (43, 1, 47.30916, 43.63615, 0.0, 0.0),
+            (44, 1, 35.323627, 62.254757, 3.5286765, -2.6731148),
+            (45, 1, 76.62009, 62.116184, -3.2763104, -1.5150661),
+            (46, 1, 23.336575, 7.139406, 0.61577135, 0.8633472),
+            (47, 1, 65.60431, 95.53454, 0.0, 0.0),
+            (48, 1, 65.41659, 2.2820776, -1.4683324, 0.52982354),
+            (49, 1, 49.128098, 96.90549, 0.93732715, 0.09877261),
+            (50, 1, 50.696255, 11.563424, -0.0451515, 2.0839286),
+            (51, 1, 22.991491, 82.70132, 1.2271261, -1.1613007),
+            (52, 1, 28.573847, 47.88965, 3.2054765, -0.48173562),
+            (53, 1, 93.77798, 28.002708, -0.9278662, 0.7691433),
+            (54, 1, 43.22374, 44.749645, 0.0, 0.0),
+            (55, 1, 82.79384, 28.012611, 0.0, 0.0),
+            (56, 1, 24.418934, 48.347263, 2.719184, -0.7559122),
+            (57, 1, 79.78631, 85.02438, -1.6593771, -0.70220155),
+            (58, 1, 49.40039, 31.92766, 0.37953627, 3.2384002),
+            (59, 1, 64.3474, 12.43881, -1.1273699, 1.7852266),
+            (60, 0, 56.676785, 52.1954, 0.0, 0.0),
+            (61, 1, 66.30968, 7.89659, -1.1474166, 1.1864578),
+            (62, 0, 44.06593, 48.22023, 0.0, 0.0),
+            (63, 0, 55.591904, 46.616833, 0.0, 0.0),
+            (64, 1, 47.041706, 4.979722, 0.44485623, 1.6346983),
+            (65, 0, 47.339417, 56.15348, 0.0, 0.0),
+            (66, 1, 41.49469, 78.14655, 1.4289749, -2.3548744),
+            (67, 0, 51.549156, 43.64717, 0.0, 0.0),
+            (68, 0, 53.170113, 54.021072, 0.0, 0.0),
+            (69, 1, 22.939249, 33.655323, 1.7979269, 0.9046372),
+            (70, 0, 46.061634, 51.073704, 0.0, 0.0),
+            (71, 1, 41.644985, 9.432338, 0.33430976, 1.492975),
+            (72, 0, 53.974155, 50.25757, 0.0, 0.0),
+            (73, 0, 46.86766, 47.47441, 0.0, 0.0),
+            (74, 1, 65.676125, 17.736664, -0.65470195, 1.346456),
+            (75, 0, 49.81276, 55.32044, 0.0, 0.0),
+            (76, 1, 54.40454, 70.96527, -0.097684175, -1.8280957),
+            (77, 0, 51.598503, 46.069515, 0.0, 0.0),
+            (78, 0, 48.712574, 53.19383, 0.0, 0.0),
+            (79, 1, 3.8632488, 36.864677, 0.2346915, 0.09732793),
+            (80, 0, 52.79121, 47.52433, 0.0, 0.0),
+            (81, 1, 50.867123, 38.45163, -0.0017305993, 0.7280196),
+            (82, 0, 47.18534, 50.219124, 0.0, 0.0),
+            (83, 0, 51.144207, 49.646935, 0.0, 0.0),
+            (84, 1, 38.30623, 31.176104, 0.0, 0.0),
         ];
         assert_eq!(snapshot(&sim), expected);
     }
@@ -1500,7 +1658,7 @@ mod tests {
         // Serial reference: same chunks, same helper, plain loop + fixed fold.
         let n = sim.particles.len();
         let w = sim.cfg.workers as usize;
-        let chunks: Vec<(usize, usize)> = (0..w).map(|k| (k * n / w, (k + 1) * n / w)).collect();
+        let chunks = chunk_bounds(n, w);
         let dt = sim.cfg.dt;
         let before: Vec<(f32, f32)> = sim.particles.iter().map(|p| (p.vx, p.vy)).collect();
 
@@ -1514,9 +1672,9 @@ mod tests {
             particles: &sim.particles,
             hash: &sim.hash,
             attraction: &sim.cfg.attraction,
+            cutoff: &sim.force_cutoff,
             x_size: sim.cfg.x_size as f32,
             y_size: sim.cfg.y_size as f32,
-            rmax: sim.cfg.interaction_radius_max,
             force_scale: sim.cfg.force_scale,
         };
         let mut accs = vec![vec![(0.0f32, 0.0f32); n]; w];
@@ -1543,6 +1701,128 @@ mod tests {
             assert_eq!(p.vx, ex, "particle {i} vx diverged");
             assert_eq!(p.vy, ey, "particle {i} vy diverged");
         }
+    }
+
+    #[test]
+    fn collision_detection_parallel_equals_serial() {
+        // The W-chunk collision detection, executed once via rayon::scope and
+        // once via a plain serial `for k in 0..W` loop over the same chunks,
+        // must yield byte-identical particle state after resolution:
+        // parallelism is a pure optimization for collision too (plan.md §5.3),
+        // exactly like the forces test above.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nworkers = 4\nparticle_radius = 3.0\ninteraction_radius_max = 80.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 200\n",
+        );
+        let mut sim = Sim::new(cfg, 7);
+        // Dense 20x10 grid, spacing 2 < touch 6: guaranteed overlapping
+        // collision chains (order-sensitive resolution).
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = 10.0 + (i % 20) as f32 * 2.0;
+            p.y = 10.0 + (i / 20) as f32 * 2.0;
+        }
+        let before: Vec<Particle> = sim.particles.clone();
+        let touch = touch_distance(sim.cfg.particle_radius);
+        let x_size = sim.cfg.x_size as f32;
+        let y_size = sim.cfg.y_size as f32;
+        let cell = sim.collide_cell_size();
+        let w = sim.cfg.workers as usize;
+        let chunks = chunk_bounds(before.len(), w);
+
+        // Serial reference: same chunks, plain loop, identical detection and
+        // resolution bodies (mirrors collide() step for step).
+        sim.collide_hash
+            .rebuild(&before, sim.cfg.x_size, sim.cfg.y_size, cell);
+        let mut bufs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w];
+        for (k, &(lo, hi)) in chunks.iter().enumerate() {
+            sim.collide_hash
+                .for_each_pair_in_range(&before, lo, hi, |i, j| {
+                    let dx = wrap_delta(before[j].x - before[i].x, x_size);
+                    let dy = wrap_delta(before[j].y - before[i].y, y_size);
+                    if dx * dx + dy * dy <= touch * touch {
+                        bufs[k].push((i, j));
+                    }
+                });
+        }
+        let mut particles = before.clone();
+        for buf in &bufs {
+            for &(i, j) in buf {
+                let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
+                let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
+                let d2 = dx * dx + dy * dy;
+                particles[i].vx = 0.0;
+                particles[i].vy = 0.0;
+                particles[j].vx = 0.0;
+                particles[j].vy = 0.0;
+                let (nx, ny, overlap) = if d2 == 0.0 {
+                    (1.0f32, 0.0f32, touch)
+                } else {
+                    let d = d2.sqrt();
+                    (dx / d, dy / d, touch - d)
+                };
+                particles[i].x -= nx * overlap * 0.5;
+                particles[i].y -= ny * overlap * 0.5;
+                particles[j].x += nx * overlap * 0.5;
+                particles[j].y += ny * overlap * 0.5;
+            }
+        }
+        for p in &mut particles {
+            p.x = wrap_pos(p.x, x_size);
+            p.y = wrap_pos(p.y, y_size);
+        }
+
+        // Real parallel path.
+        sim.collide();
+
+        // Non-vacuous: the reference must have actually resolved collisions.
+        assert!(
+            particles
+                .iter()
+                .zip(&before)
+                .any(|(a, b)| a.x != b.x || a.y != b.y || a.vx != b.vx || a.vy != b.vy),
+            "reference state unchanged: no collisions were detected"
+        );
+        for (i, (a, b)) in sim.particles.iter().zip(&particles).enumerate() {
+            assert_eq!(a.x, b.x, "particle {i} x diverged");
+            assert_eq!(a.y, b.y, "particle {i} y diverged");
+            assert_eq!(a.vx, b.vx, "particle {i} vx diverged");
+            assert_eq!(a.vy, b.vy, "particle {i} vy diverged");
+        }
+    }
+
+    #[test]
+    fn collision_found_across_collide_hash_cell_boundary() {
+        // Guards the `cell >= touch` invariant of `collide_cell_size` (plan.md
+        // §8.2): two particles touching across a cell boundary of the
+        // collision-sized hash must still be detected and separated. With
+        // radius 2 (touch 4) in a 100x100 world the collide cell is exactly 4,
+        // so x = 4 is a boundary.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nparticle_radius = 2.0\ninteraction_radius_max = 80.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        assert_eq!(sim.collide_cell_size(), 4.0);
+        sim.particles[0].x = 3.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[1].x = 4.9; // 1.9 apart: touching, cells (0,·) and (1,·)
+        sim.particles[1].y = 10.0;
+        // Give them velocity so the "stop" asserts below are non-vacuous.
+        sim.particles[0].vx = 3.5;
+        sim.particles[0].vy = -1.25;
+        sim.particles[1].vx = -2.0;
+        sim.particles[1].vy = 0.75;
+        sim.collide();
+        let (a, b) = (&sim.particles[0], &sim.particles[1]);
+        assert_eq!((a.vx, a.vy), (0.0, 0.0), "cross-boundary pair not stopped");
+        assert_eq!((b.vx, b.vy), (0.0, 0.0), "cross-boundary pair not stopped");
+        let d = wrap_delta(b.x - a.x, 100.0);
+        assert!(
+            d.abs() >= 4.0 - 1e-5,
+            "particles still overlapping after separation: {d}"
+        );
+        assert!(a.x < 3.0, "particle 0 should be pushed left, got {}", a.x);
+        assert!(b.x > 4.9, "particle 1 should be pushed right, got {}", b.x);
     }
 
     #[test]
@@ -1614,9 +1894,12 @@ mod tests {
 
         // Case 3: 3×3 scan path (nx = ny = 3) with every particle in one cell
         // (0,0), so the scan's only non-empty cell visit yields ascending j —
-        // exactly the raw loop's inner order. 10×10 lattice, all pairs within
-        // the cutoff (max distance ≈ 31.8 < 0.9 × 40 = 36).
-        let toml3 = "x_size = 100\ny_size = 100\nworkers = 4\n\n\
+        // exactly the raw loop's inner order. `interaction_radius_max = 40`
+        // must be set explicitly: with the default 80 the cell is 80 → nx = 2
+        // and the O(n²) fallback would run instead of the 3×3 path. 10×10
+        // lattice, all pairs within the cutoff (max distance ≈ 31.8 < 0.9 × 40
+        // = 36).
+        let toml3 = "x_size = 100\ny_size = 100\nworkers = 4\ninteraction_radius_max = 40.0\n\n\
                      [[particles]]\ncolor = \"#ff0000\"\ncount = 50\n\n\
                      [[particles]]\ncolor = \"#00ff00\"\ncount = 50\n\n\
                      [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.9\n";
@@ -1656,7 +1939,7 @@ mod tests {
                     let d = d2.sqrt();
                     let a = cfg.attraction[sim.particles[i].color_index as usize]
                         [sim.particles[j].color_index as usize];
-                    let m = force_magnitude(a, d, rmax, force_scale);
+                    let m = force_magnitude(a, d, rmax * a.abs(), force_scale);
                     if m == 0.0 {
                         continue;
                     }

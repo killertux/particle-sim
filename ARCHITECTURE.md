@@ -19,8 +19,9 @@ Three properties shape every decision:
 
 1. **Determinism** — same config + seed ⇒ byte-identical state at every tick.
 2. **Headless ≡ live** — one `Sim::tick()` used by recording, window, and wasm alike.
-3. **Speed** — ~100k particles ~1.8× faster than the previous single-threaded build
-   (multi-threaded force step), without breaking (1).
+3. **Speed** — ~100k particles ~3.4× faster than the original single-threaded build
+   (multi-threaded force step + parallel collision detection + touch-sized collision
+   hash), without breaking (1).
 
 ## 2. Crate & module layout
 
@@ -59,7 +60,7 @@ pub struct Config {
     pub x_size: u32, pub y_size: u32,
     pub dt: f32, pub particle_radius: f32,
     pub interaction_radius_max: f32, pub force_scale: f32,
-    pub workers: u32,                  // force-step chunk count, 1..=64 (default 8)
+    pub workers: u32,                  // force + collision-detection chunk count, 1..=64 (default 8)
     pub palette: Vec<Color>,           // index == color index used everywhere
     pub initial_counts: Vec<u32>,      // parallel to palette
     pub sources: Vec<Source>,
@@ -89,8 +90,10 @@ pub struct Sim {
     tick: u64, next_id: u64,
     force_accs: Vec<Vec<(f32, f32)>>, // one accumulator per worker chunk;
                                       // accs[0] holds the folded result
-    collide_pairs: Vec<(usize, usize)>, // reused collision-pair buffer
-    hash: SpatialHash,             // reused spatial hash
+    collide_pair_bufs: Vec<Vec<(usize, usize)>>, // per-chunk collision-pair buffers
+    force_cutoff: Vec<f32>,        // per-color-pair force cutoff (flat row-major)
+    hash: SpatialHash,             // force-sized spatial hash
+    collide_hash: SpatialHash,     // touch-sized spatial hash
 }
 ```
 
@@ -148,12 +151,20 @@ emit → forces → integrate → wrap → collide → transform
    parallel vs. serial execution is bit-identical; afterwards they are folded in fixed
    chunk order (`accs[0] += accs[1] += …`), then `v += a * dt`. The only order-sensitive
    operation is the serial fold, so the result depends on `workers` but never on rayon's
-   pool size or scheduling.
+   pool size or scheduling. The pair body skips the `sqrt` for pairs whose magnitude is
+   provably zero — `attraction == 0`, or beyond the precomputed per-color-pair cutoff
+   `interaction_radius_max · |A|` (the exact value the old code recomputed per pair, so
+   this micro-opt is bit-identical; plan.md §3).
 3. **integrate** — `pos += v * dt`.
 4. **wrap** — `pos = wrap_pos(pos, size)` (toroidal).
-5. **collide** — rebuild the hash; for each touching pair, zero both velocities and
-   separate along the center line so the distance becomes exactly `2·particle_radius`
-   (each moves half the overlap); re-wrap afterwards.
+5. **collide** — rebuild the *collision-sized* hash (§6); detect touching pairs in
+   parallel over the same `workers` chunks as forces (chunk `k` scans outer indices
+   `i ∈ [lo_k, hi_k)` and appends to its own buffer), then resolve **serially in chunk
+   order**, which reproduces the exact pair sequence of a single serial scan: for each
+   touching pair, zero both velocities and separate along the center line so the distance
+   becomes exactly `2·particle_radius` (each moves half the overlap); re-wrap afterwards.
+   Detection is the expensive, embarrassingly parallel part; resolution mutates shared
+   particles and is order-sensitive, so it stays serial (plan.md §5).
 6. **transform** — apply reactions (below).
 
 ### Force rule
@@ -185,14 +196,25 @@ exerts force on itself; coincident pairs (`d == 0`) are skipped.
 
 ## 6. Spatial hash
 
-Neighbor search is a uniform grid over the torus, used by `forces` and `collide`.
+Neighbor search is a uniform grid over the torus, backed by **two** `SpatialHash`
+instances on `Sim`, one per step, because the two steps need very different cell sizes
+(plan.md §4):
 
-- **Cell size** = `max(interaction_radius_max, 2·particle_radius)` — one grid covers both
-  the largest force cutoff and the touch distance.
+- **Force hash** (`hash`, used by `forces`): cell size =
+  `max(interaction_radius_max, 2·particle_radius)` — the largest force cutoff. Retained
+  exactly as before the collision hash existed, so the force pair order is unchanged for
+  every config.
+- **Collision hash** (`collide_hash`, used by `collide`): cell size =
+  `max(2·particle_radius, max(x_size, y_size) / 512)` — the touch distance, capped so the
+  counting-sort prefix-sum stays cheap on large sparse worlds (`≤ 512` cells/axis →
+  `≤ ~262k` cells). `cell >= touch` keeps the 3×3 block complete for every touching pair.
+  On `perf.toml` this cuts the collision scan from ~7.6M candidate pairs to ~170k.
+
 - **Layout**: a flat counting-sort structure — `counts` (per cell), `offsets`
   (prefix sums), `indices` (particles grouped by cell), `cells` (per-particle flat cell
   index, reused between passes). `rebuild` reuses all buffers; only grid/cell-size changes
-  reallocate. No per-tick `Vec<Vec<u32>>`.
+  reallocate. No per-tick `Vec<Vec<u32>>`. Because the two instances have different cell
+  sizes, each keeps its own grid and neither reallocates when the other's size changes.
 - **Pair iteration** (`for_each_pair` / `for_each_pair_in_range`): for each particle in
   index order (or, for a chunk, only outer indices `i ∈ [lo, hi)`), walk its modular
   3×3 block (`cx±1, cy±1` wrapped with `rem_euclid`) and yield neighbors with `j > i`.
@@ -216,19 +238,26 @@ enforced structurally:
   float results reproducible.
 - **Fixed-reduction-order parallelism** — the force step's only order-sensitive operation
   is the serial chunk fold (§5), whose order is fixed and whose chunk count comes from
-  `cfg.workers`, never from rayon's pool or `num_cpus`. Thread count and scheduling are
-  therefore irrelevant to the result; `workers = 1` is the pre-threading loop exactly
-  (`workers_1_is_bit_identical_to_prerefactor`).
+  `cfg.workers`, never from rayon's pool or `num_cpus`. Collision detection uses the same
+  chunk partition and resolves **serially in chunk order**, reproducing a single serial
+  scan's pair sequence exactly. Thread count and scheduling are therefore irrelevant to
+  the result; `workers = 1` is the canonical serial decomposition
+  (`workers_1_is_bit_identical_to_prerefactor`, `parallel_equals_serial_chunks`,
+  `collision_detection_parallel_equals_serial`).
 - **No wall-clock** influences state. Speed (live) and tick count (headless) only decide
   *how many* ticks run, never *what a tick does*. The live loop uses wall-clock only for
   cadence, which does not touch particle state.
 
-Consequences of `workers`: f32 addition is non-associative, so chunked accumulation
+Consequences of the M7 changes: f32 addition is non-associative, so chunked accumulation
 reorders additions and (for configs with attraction) changes the last bits of the physics
-versus the pre-threading output. That is a one-time physics-content change, not a format
-change: `PTS1`/`VERSION` is untouched, old recordings still play, configs without
-attraction are unaffected (zero forces reorder as zero), and `workers = 1` reproduces the
-old output bit-for-bit.
+versus the pre-threading output; the collision-sized hash (plan.md §4) likewise reorders
+collision resolution for configs with **overlapping** collisions — attraction-less configs
+are affected by this second change even though their forces are untouched, while isolated
+collisions resolve identically. Both are one-time physics-content changes, not format
+changes: `PTS1`/`VERSION` is untouched and old recordings still play. The `workers`
+reordering alone leaves configs without attraction bit-identical (zero forces reorder as
+zero); `workers = 1` reproduces the canonical serial decomposition of the *current* code —
+the golden constant was re-captured after the collision hash landed.
 
 ## 8. Recording format (`PTS1`, version 1)
 
@@ -304,15 +333,20 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 
 ## 12. Performance
 
-- Spatial hash keeps the force/collide steps near-linear in particle count (no O(n²)).
-- Per-tick allocation is eliminated from the hot loop: `force_accs`, `collide_pairs`, and
-  the spatial-hash buffers are reused; `wrap_delta` is branch-based (bit-identical to the
-  old `rem_euclid` form, no f32 division).
-- The force step runs on `workers` threads (default 8) via the disjoint-buffer + fixed-fold
-  scheme of §5 — deterministic by construction, independent of the rayon pool size.
-  `integrate`/`wrap` use `par_iter_mut` (order-independent). `emit`, `collide`, `transform`,
-  and the hash rebuild stay serial; collision-heavy and transform-heavy configs are bounded
-  by those serial phases (Amdahl).
+- Two spatial hashes keep both hot steps near-linear in particle count (no O(n²)): the
+  force hash is sized for the force cutoff; the collision hash is **touch-sized**
+  (`max(2·particle_radius, max(x_size, y_size)/512)`), so collision detection walks only
+  pairs that could possibly touch (~170k candidate pairs vs ~7.6M on `perf.toml`).
+- Per-tick allocation is eliminated from the hot loop: `force_accs`, `collide_pair_bufs`,
+  `force_cutoff`, and both spatial-hash buffer sets are reused; `wrap_delta` is
+  branch-based (bit-identical to the old `rem_euclid` form, no f32 division). The force
+  pair body skips the `sqrt` for pairs whose magnitude is provably zero (same-color pairs,
+  or beyond the precomputed per-color-pair cutoff) — bit-identical.
+- The force step and collision **detection** run on `workers` threads (default 8) via the
+  disjoint-buffer + fixed-fold/chunk-order scheme of §5 — deterministic by construction,
+  independent of the rayon pool size. `integrate`/`wrap` use `par_iter_mut`
+  (order-independent). `emit`, `transform`, the hash rebuilds, and collision
+  **resolution** (order-sensitive "stop + separate") stay serial.
 - `[profile.release]` enables `lto = "thin"` + `codegen-units = 1`.
 - Benchmark: `examples/bench.rs` over the workload configs
   (`perf.toml` force-heavy, `collide.toml` collision-heavy, `emit_transform.toml`
@@ -337,7 +371,10 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Transformation | greedy mutual-touch, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
 | Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
 | Determinism | stable order, fixed pair order, fixed-reduction-order threading | The product's core promise; beats raw throughput. |
-| Threading | `rayon`, force step chunked by `workers` (default 8) into disjoint buffers + serial chunk-index fold | Speed without losing determinism: thread count/scheduling can't change the result. `workers` joins the determinism tuple; `workers = 1` == old behavior. |
-| Cell size | `max(interaction_radius_max, 2·particle_radius)` | One hash covers forces *and* collisions. |
+| Threading | `rayon`, force step chunked by `workers` (default 8) into disjoint buffers + serial chunk-index fold | Speed without losing determinism: thread count/scheduling can't change the result. `workers` joins the determinism tuple; `workers = 1` == the canonical serial decomposition. |
+| Force sqrt skip | skip the `sqrt` for pairs with provably-zero magnitude (attraction 0 or beyond the precomputed per-color-pair cutoff) | ~40% of force pairs on `perf.toml` pay nothing for a discarded `sqrt`; bit-identical (same cutoff value, same magnitude expression). |
+| Collision hash | touch-sized cell `max(2·radius, max(x,y)/512)`, separate from the force hash | Collision only cares about the touch distance; the force-sized cell walked ~20× too many pairs. Deterministic: same pair *set*, new canonical resolution order (golden re-captured). |
+| Collision detection | parallel over `workers` chunks + serial resolution in chunk order | Detection is the expensive, embarrassingly parallel part; resolution mutates shared particles and is order-sensitive (must stay serial). Bit-identical to serial detection. |
+| Cell size | two grids: force `max(interaction_radius_max, 2·radius)`; collision touch-sized, capped 512 cells/axis | One hash can't serve both steps efficiently; two instances keep both rebuilds reallocation-free. |
 | Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |
 | wasm | headless core + canvas, no macroquad | Browser demo without duplicating physics; entropy avoided via explicit seeds. |

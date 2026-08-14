@@ -1,442 +1,425 @@
-# plan.md — Deterministic multi-threading (rayon)
+# plan.md — Faster tick: collision-scaled hash (A), force sqrt skip (B), parallel collision detection (C)
 
-Status: **DONE.** All phases complete: baseline captured (§11 Phase 0), rayon
-implementation + tests green (§11 Phase 1), after-measurements recorded (§11 Phase 2),
-docs updated (README/AGENTS/ARCHITECTURE, §11 Phase 3). The wasm demo still builds and is
-bit-identical to native at workers 8. All decisions below were confirmed before
-implementation; the measured tables are at the bottom of this file.
-
----
-
-## 1. Goal
-
-Make `Sim::tick()` faster with multiple threads **without losing determinism**. The target is
-the **force** phase (step 2), which dominates force-heavy configs like `perf.toml`. The other
-phases are either already cheap or inherently order-sensitive (see §7).
-
-The guarantee we are aiming for is the *strong* one: the parallel result must be **bit-identical
-to a canonical serial execution of the same decomposition**, and therefore independent of actual
-thread count / scheduling. "Reproducible but racy" is not acceptable.
+Status: **DONE.** All phases complete: baseline captured (Phase 0), B/A/C implemented with
+tests green (§8), after-measurements recorded (bottom tables), docs updated
+(ARCHITECTURE/AGENTS/README, Phase 4). The wasm demo still builds and is bit-identical to
+native at workers 8 (node harness 14/14). B and C are bit-identical; A reordered collision
+resolution, so the `workers = 1` golden was re-captured (§8.2).
 
 ---
 
-## 2. Confirmed decisions
+## 1. Why (profiling summary)
 
-1. **Threading:** `rayon` (add with `cargo add rayon`).
-2. **`workers` becomes a config option**, default **8**. Top-level TOML key: `workers = 8`.
-3. **Disclaimer:** changing `workers` changes the output. `workers` is part of the effective
-   determinism input tuple `(config, seed)`. Document this in README, AGENTS, and ARCHITECTURE.
+Profiling (`sample`, the built-in macOS sampler, plus the `profile_phase_breakdown` ignored test)
+on the 100k-particle `perf.toml` shows where the time goes:
+
+| phase | ms/tick | % | parallel? |
+|---|---|---|---|
+| `emit` | 0.00 | 0% | — |
+| `forces` | 18.92 | 37% | ✅ rayon |
+| `integrate` | 0.13 | 0.2% | ✅ rayon |
+| `wrap` | 0.20 | 0.4% | ✅ rayon |
+| **`collide`** | **31.91** | **62%** | ❌ serial |
+| `transform` | 0.00 | 0% | — |
+| **total** | **51.15** | | |
+
+Sampling confirms it:
+
+- Rayon workers are parked ~70% of the time (`__psynch_cvwait` ≈ 55k of ~78k samples); the main
+  thread spends ~35% of its tick time waiting at `LockLatch::wait_and_reset` (load imbalance on
+  the 4P+4E Apple-Silicon cores).
+- The only substantial parallel work is `ForceContext::accumulate_chunk` (force math).
+- For `collide.toml` (60k particles, 109 ms/tick) the serial collision work is even more dominant.
+
+So the parallelization landed on the *smaller* half of the tick. Amdahl's law: with `collide`
+still serial at 62%, the best possible speedup from forces alone is `51.15 / 32.2 ≈ 1.59×`.
+
+Reference numbers (release build, `bench` example, fixed seed 1, 8 rayon threads):
+
+| workload | ms/tick |
+|---|---|
+| `perf.toml` (100k, force-heavy) | ~51.6 |
+| `collide.toml` (60k, collision-heavy) | ~108.9 |
+| `emit_transform.toml` (8.5k @ 40 ticks) | ~49.1 |
 
 ---
 
-## 3. Why we cannot be bit-identical to today's single-threaded output
+## 2. What we'll do
 
-`f32` addition is non-associative: `(a + b) + c != a + (b + c)` in general. Today's `forces()`
-accumulates every pair into **one** `force_acc[i]` buffer in a single interleaved order
-(outer `i` ascending, then neighbors in spatial-hash order). Any chunked parallel reduction
-reorders those additions and changes the last bits of the result.
+| # | Change | Effect | Output change? |
+|---|---|---|---|
+| **B** | Skip wasted `sqrt` in the force pair loop (zero-attraction pairs) | forces 18.9 → ~14–16 ms (measured: ~neutral — see bottom tables) | **No** (bit-identical) |
+| **A** | Give collision its own touch-sized spatial hash instead of the force-sized one | collide ~32 ms → low single digits on perf.toml (measured: perf 52.1 → 36.7 total — see bottom tables) | **Yes** (collision *order* changes) |
+| **C** | Parallelize collision *detection* (resolution stays serial) | collide detection parallel | **No** on top of A (bit-identical) |
 
-Consequence: the parallel version defines a **new canonical trajectory**. This is a one-time
-physics-content change, not a format change:
-
-- The recording **format** (`PTS1`, `recording::VERSION = 1`) is unchanged and old `.bin` files
-  still play correctly.
-- Configs **with attraction** produce different particle positions than before (same seed).
-- Configs **without attraction** are unaffected (forces are all zero, so reordering zero is still
-  zero).
-
-We deliberately define a special case that *does* reproduce the old order exactly:
-
-> **`workers = 1` is bit-identical to the pre-change single-threaded result.**
-
-One chunk `[0, n)`, one buffer, no fold = the old loop. Use this as the regression anchor (§10).
+A is the big structural win; B is a free, bit-identical micro-win; C recovers parallelism for the
+collision-heavy workloads (`collide.toml`) and is bit-identical to the post-A serial collision.
 
 ---
 
-## 4. The core idea
+## 3. B — skip the wasted `sqrt` (bit-identical)
 
-Split the force step's outer loop (particle indices `0..n`) into `W` contiguous index chunks.
-Chunk `k` owns particles `i ∈ [lo_k, hi_k)` and writes into its **own** accumulator
-`acc_k` (full length `n`, because its `-F` terms land on larger-index particles in later
-chunks). Each chunk runs the *same* inner pair order as today. After all chunks are done,
-fold in a **fixed** order:
+### 3.1 Problem
 
-```
-acc[i] = acc_0[i] + acc_1[i] + … + acc_{W-1}[i]      // always k = 0 .. W-1
-```
-
-Key property: every unordered pair `(i, j)`, `j > i`, is handled by exactly one chunk — the
-chunk containing `i = min(i, j)`. That chunk does
-
-```
-acc_k[i] += F      // +F to the smaller index
-acc_k[j] -= F      // -F to the larger index
-```
-
-so the fold reconstructs the equal-and-opposite force exactly once per pair.
-
-Because each chunk writes a **disjoint** buffer, running the chunks in parallel vs. serially
-(`for k in 0..W`) produces **identical floats**. There is no shared mutable float state during
-the parallel region; the only order-sensitive operation is the fold, which is serial and fixed.
-That is what makes thread count and scheduling irrelevant to the result.
-
-### Sketch
+`ForceContext::accumulate_chunk` computes `d2.sqrt()` for **every** candidate pair before it
+knows whether the pair interacts:
 
 ```rust
-// Sim field (replaces the current single force_acc):
-force_accs: Vec<Vec<(f32, f32)>>,   // length == workers, each resized to n per tick
-
-fn forces(&mut self) {
-    let n = self.particles.len();
-    if n < 2 { return; }
-    let w = self.cfg.workers as usize;
-
-    for buf in &mut self.force_accs { buf.resize(n, (0.0, 0.0)); }
-    self.hash.rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, self.cell_size());
-
-    let chunks: Vec<(usize, usize)> = (0..w).map(|k| (k * n / w, (k + 1) * n / w)).collect();
-
-    let (particles, hash, accs) = (&self.particles, &self.hash, &mut self.force_accs);
-    rayon::scope(|s| {
-        for (k, &(lo, hi)) in chunks.iter().enumerate() {
-            let acc = &mut accs[k];
-            s.spawn(move |_| {
-                acc.fill((0.0, 0.0));
-                hash.for_each_pair_in_range(particles, lo, hi, |i, j| {
-                    // ...identical body to today's for_each_pair closure...
-                    acc[i].0 += ux * m; acc[i].1 += uy * m;
-                    acc[j].0 -= ux * m; acc[j].1 -= uy * m;
-                });
-            });
-        }
-    });
-
-    // Canonical serial fold into accs[0], always in k order.
-    let (first, rest) = accs.split_first_mut().unwrap();
-    for other in rest {
-        for (f, o) in first.iter_mut().zip(other.iter()) {
-            f.0 += o.0; f.1 += o.1;
-        }
-    }
-
-    let dt = self.cfg.dt;
-    self.particles.par_iter_mut().zip(first.iter())
-        .for_each(|(p, &(ax, ay))| { p.vx += ax * dt; p.vy += ay * dt; });
-}
+let d2 = dx * dx + dy * dy;
+if d2 == 0.0 { return; }
+let d = d2.sqrt();                       // paid for ALL ~7.6M pairs
+let a = self.attraction[ci][cj];
+let m = force_magnitude(a, d, self.rmax, self.force_scale); // returns 0 for a==0 / d>=cutoff
 ```
 
-The per-pair body (wrap_delta, d², sqrt, attraction lookup, `force_magnitude`, unit vector,
-d==0 skip, `m == 0.0` skip) is **unchanged** — copy it verbatim from the current closure.
+In `perf.toml`, ~40% of pairs are same-color (attraction 0) and many more are beyond the cutoff,
+yet every one pays a `sqrt`. The result of that `sqrt` is discarded whenever `m == 0`.
+
+### 3.2 Change
+
+1. Precompute a **per-color-pair cutoff** once at construction (it depends only on config), and
+   store it on `Sim` as a flat `Vec<f32>` (length `palette_len²`):
+
+   ```rust
+   // in Sim::new
+   let p = cfg.palette.len();
+   let mut force_cutoff = Vec::with_capacity(p * p);
+   for a in 0..p {
+       for b in 0..p {
+           force_cutoff.push(cfg.interaction_radius_max * cfg.attraction[a][b].abs());
+       }
+   }
+   ```
+
+   (`interaction_radius_max * |a|` is exactly the `cutoff` the old `force_magnitude` recomputed
+   per pair, so this is the same value.)
+
+2. Replace `rmax: f32` in `ForceContext` with `cutoff: &'a [f32]` (flat). `palette_len` is
+   `attraction.len()` (the matrix is square).
+
+3. Rewrite the pair body to skip the `sqrt` when the pair is guaranteed non-interacting:
+
+   ```rust
+   let dx = wrap_delta(self.particles[j].x - self.particles[i].x, self.x_size);
+   let dy = wrap_delta(self.particles[j].y - self.particles[i].y, self.y_size);
+   let d2 = dx * dx + dy * dy;
+   let ci = self.particles[i].color_index as usize;
+   let cj = self.particles[j].color_index as usize;
+   let a = self.attraction[ci][cj];
+   if a == 0.0 { return; }                 // exact: magnitude would be 0.0 — skip sqrt
+   if d2 == 0.0 { return; }                // coincident (unchanged)
+   let c = self.cutoff[ci * self.attraction.len() + cj];
+   let d = d2.sqrt();
+   if d >= c { return; }                   // unchanged cutoff check
+   let m = a * self.force_scale * (1.0 - d / c); // keep this EXACT expression shape
+   if m == 0.0 { return; }                 // covers force_scale == 0.0
+   let inv = 1.0 / d;
+   let (ux, uy) = (dx * inv, dy * inv);
+   acc[i].0 += ux * m; acc[i].1 += uy * m;
+   acc[j].0 -= ux * m; acc[j].1 -= uy * m;
+   ```
+
+4. Change `force_magnitude` to take the precomputed cutoff: signature
+   `force_magnitude(a: f32, d: f32, cutoff: f32, force_scale: f32) -> f32` (drop
+   `interaction_radius_max`; keep the `d >= cutoff → 0` and the `a * force_scale * (1.0 - d/cutoff)`
+   expression unchanged). Update the `force_magnitude_cases` test to pass explicit cutoffs.
+
+### 3.3 Why it is bit-identical
+
+- `a == 0.0` early-out: the old code computed `d` then returned `0.0` from `force_magnitude`
+  (which contributes nothing to any accumulator). Skipping the `sqrt` changes no value.
+- `cutoff` precomputed once == the old per-pair `interaction_radius_max * attraction.abs()`
+  (same two operands, same multiply).
+- The `d >= c` check and the magnitude expression `a * force_scale * (1.0 - d / c)` are
+  byte-for-byte the same operations in the same order.
+
+**Regression signal:** the existing `workers_1_is_bit_identical_to_prerefactor` test pins the
+pre-threading state, and `workers = 1` == the serial loop. After B, that test **must still
+pass unchanged** — it is the proof that B changed no output.
+
+> Optional (NOT bit-identical, skip by default): also early-out `d2 >= c*c` (squared cutoff)
+> before the `sqrt` to skip *out-of-range* pairs too. `d2 >= cutoff²` is not exactly equivalent
+> to `sqrt(d2) >= cutoff` at the boundary, so this can flip a 1-ulp case and would need golden
+> regen. Do it only if the bit-identical version is measured as insufficient; it can be bundled
+> with A's golden regen.
 
 ---
 
-## 5. Config changes (`src/config.rs`)
+## 4. A — collision-sized spatial hash (changes output)
 
-- Add `pub workers: u32` to `Config`.
-- Add to the private `Raw*` struct a top-level field:
-  `#[serde(default = "default_workers")] pub workers: u32`, with
-  `fn default_workers() -> u32 { 8 }`.
-- In `Config::resolve`, validate: `1 <= workers <= 64`. Rationale for the cap: the accumulator
-  is `W × n × 2 × 4` bytes, so a runaway `workers` value is an OOM hazard; 64 covers any
-  realistic machine. Error message must name the field and range (mirror the style of the other
-  validation rules).
-- Include `workers` in the `Display` summary (so `--help`/config echo surfaces the disclaimer
-  context).
-- Add a test for default (missing key → 8) and for out-of-range rejection (0, 65).
+### 4.1 Problem
 
-> NOTE: `workers` controls **only** the force-accumulation chunk count (`W`). `integrate` and
-> `wrap` are parallelized with order-independent `par_iter_mut`, so their results do not depend
-> on `workers` (see §7).
+`Sim::cell_size()` returns `interaction_radius_max.max(2.0 * particle_radius)`. In `perf.toml`
+that is `max(80, 4) = 80`, so collision detection — which only cares about a **4-unit touch
+distance** — walks the full ~7.6M-pair force neighborhood *serially* just to find a handful of
+touching pairs (~20× more pairs than necessary). That is the 31.9 ms.
 
----
+### 4.2 Change
 
-## 6. Code changes (`src/sim.rs`)
+Give collision its **own** hash with a touch-appropriate cell size, leaving the force hash
+untouched.
 
-1. **`Sim` field:** replace `force_acc: Vec<(f32, f32)>` with
-   `force_accs: Vec<Vec<(f32, f32)>>`. In `Sim::new`, initialize
-   `force_accs: vec![Vec::new(); cfg.workers as usize]`.
-2. **`forces()`:** rewrite as in §4. Capture read-only `x_size, y_size, rmax, force_scale,
-   attraction` before the `rayon::scope` (they are `Copy`/`&Sync`, so borrowing across threads
-   is fine — `Particle` and `SpatialHash` are already `Sync`; no changes needed there).
-3. **`SpatialHash::for_each_pair_in_range(&self, particles, lo, hi, f)`:** add a method that
-   runs the **identical** pair scan as `for_each_pair` but only for outer `i ∈ [lo, hi)`,
-   preserving inner order. Two cases:
-   - `nx < 3 || ny < 3` fallback: `for i in lo..hi { for j in (i+1)..n { f(i, j); } }`.
-   - normal 3×3 scan: iterate `i` over `particles[lo..hi]` (with the original index, not a
-     re-based one), keep the `if j > i` guard. **Keep the `j > i` guard** — it is what assigns
-     each pair to the chunk of the smaller index and must not be dropped.
-   - Simplest implementation: factor the existing `for_each_pair` into a shared private helper
-     parameterized by `(lo, hi)`, and have `for_each_pair` call it with `(0, n)`. Do not
-     duplicate the 3×3 logic.
-4. **`integrate()` and `wrap_all()`:** use `self.particles.par_iter_mut().for_each(...)`. The
-   per-particle math is unchanged and has no cross-particle dependency, so this is bit-identical
-   to the serial loop regardless of how rayon splits the slice.
-5. **Leave unchanged (serial):** `emit` (id assignment order), `collide` (detection + serial
-   resolution), `transform` (greedy matching + `Vec::remove`), and the spatial-hash rebuild
-   (O(n) counting sort — not the bottleneck).
-6. **Import:** `use rayon::prelude::*;` in `sim.rs` (only where needed).
+1. Add a second field to `Sim`: `collide_hash: SpatialHash` (init `SpatialHash::default()` in
+   `Sim::new`). `hash` stays for forces; `collide_hash` is for collision. Two instances avoids
+   the per-tick realloc that a single hash would suffer when the cell size flips 80 ↔ small.
 
----
+2. Add a collision cell size:
 
-## 7. Phase-by-phase verdict (tick pipeline)
+   ```rust
+   fn collide_cell_size(&self) -> f32 {
+       let touch = 2.0 * self.cfg.particle_radius;
+       // Cap the grid so the counting-sort prefix-sum stays cheap even on large
+       // sparse worlds (<= 512 cells/axis -> <= ~262k cells); cell >= touch keeps
+       // the 3x3 block complete for every touching pair.
+       let cap = (self.cfg.x_size.max(self.cfg.y_size)) as f32 / 512.0;
+       touch.max(cap)
+   }
+   ```
 
-| Phase | Parallelize? | Why |
-|---|---|---|
-| `emit` | No | Appends to `particles` and assigns ids in source order; cheap. |
-| `forces` | **Yes** | The dominant cost; §4. |
-| `integrate` | Yes (trivial) | `pos += v·dt`, no cross-dependency, bit-identical to serial. |
-| `wrap` | Yes (trivial) | `wrap_pos` per particle, independent. |
-| `collide` | No (this round) | Detection is parallelizable like forces, but resolution is order-sensitive and stays serial. Rare in `perf.toml`. Revisit only if profiling shows it matters. |
-| `transform` | No | Inherently serial (greedy + `Vec::remove`). |
+   - `perf.toml` (6144²): cell `max(4, 12) = 12` → 512×512 cells, ~170k candidate pairs
+     (was 7.6M) — ~45× fewer, with a ~0.2 ms prefix-sum.
+   - `collide.toml` (800², touch 12): cell already 12 → A is a no-op there (its old shared cell
+     was already `max(12,12)=12`); C handles that case.
+   - The `touch.max(cap)` lower bound keeps the 3×3 block correct: two particles within `touch`
+     differ by at most one cell in each axis when `cell >= touch`.
+
+3. In `collide()`, rebuild and scan `collide_hash` with `collide_cell_size()` instead of the
+   shared `hash`/`cell_size()`. `forces()` keeps using `hash`/`cell_size()` unchanged.
+
+4. `SpatialHash` itself is **unchanged** — `rebuild` already reallocates on grid-size change and
+   `for_each_pair`/`for_each_pair_in_range` work for any cell size.
+
+### 4.3 Determinism
+
+A changes **only the collision pair enumeration order**, not the pair *set* (all touching pairs
+are still found). Output changes only where overlapping collisions are resolved in a different
+order; isolated collisions are unaffected. It is still fully deterministic — just a new canonical
+order, exactly like the earlier `workers` change.
+
+**Consequence:** the canonical trajectory changes again, so the `workers_1_is_bit_identical_to_prerefactor`
+golden constant must be **regenerated** (re-capture the post-A `workers = 1` state, update the
+provenance comment). Recording *format* (`PTS1`, `VERSION = 1`) is untouched.
 
 ---
 
-## 8. Determinism argument
+## 5. C — parallel collision detection (bit-identical on A)
 
-1. The set of pairs and the pair order within each chunk are a fixed function of
-   `(positions, hash)` — independent of threads.
-2. Each chunk writes a **disjoint** buffer; no shared mutable float state in the parallel
-   region (enforced by the `&mut accs[k]` borrow split).
-3. The fold runs in fixed `k` order after a barrier (`rayon::scope` ends).
-4. `W` comes from `cfg.workers`, a resolved config value — **not** from `num_cpus` or rayon's
-   pool size.
+### 5.1 Problem
 
-⇒ Parallel and serial execution of the chunks are bit-identical, so
-"same `(config incl. workers)` + seed ⇒ identical state at every tick" holds on any machine,
-regardless of core count.
+After A, `perf.toml` collision detection is cheap (~0.3 ms), but `collide.toml` still does a
+~3.6M-pair detection scan serially (its cell is already 12). Detection is the expensive,
+*embarrassingly parallel* part; resolution must stay serial (it mutates shared particles
+zero-velocity + separate, and is order-sensitive).
 
-Cross-machine note: basic `f32` add/sub/mul/div/sqrt are IEEE correctly-rounded, so this
-preserves cross-machine determinism to exactly the same degree as the current code (which
-already relies on that). No FMA/fast-math is introduced.
+### 5.2 Change
 
-**Critical rule to encode in AGENTS.md:** never let rayon *auto-split* the force reduction
-(`par_iter` / `par_chunks` over the accumulator). The `W` chunks are ours and fixed; the fold is
-by chunk index. Auto-splitting would size the split to the pool and reintroduce machine
-dependence.
+Split collision **detection** into `workers` chunks exactly like `forces`, collect touching pairs
+into per-chunk buffers, then resolve serially in chunk order.
 
----
+1. Replace the `Sim` field `collide_pairs: Vec<(usize, usize)>` with
+   `collide_pair_bufs: Vec<Vec<(usize, usize)>>` (length `workers`, initialized in `Sim::new`).
 
-## 9. Recording format — unchanged, with one caveat
+2. Factor the chunk-bound computation into a helper shared by `forces` and `collide`
+   (the existing u64-safe `chunks` code in `forces`):
 
-- `PTS1` / `recording::VERSION` stays **1**; `read`/`write` untouched.
-- The header does **not** store `workers`. Therefore a recording is reproducible given
-  `(config incl. workers) + seed`, not `seed` alone. Document this caveat in README/ARCHITECTURE.
-- Old `.bin` files still play (format unchanged); new runs with attraction just look different
-  from old runs with the same seed.
+   ```rust
+   fn chunk_bounds(n: usize, w: usize) -> Vec<(usize, usize)> {
+       let (n_u, w_u) = (n as u64, w as u64);
+       (0..w).map(|k| {
+           let k_u = k as u64;
+           ((k_u * n_u / w_u) as usize, ((k_u + 1) * n_u / w_u) as usize)
+       }).collect()
+   }
+   ```
 
----
+3. Rewrite the detection half of `collide()`:
 
-## 10. Tests
+   ```rust
+   let touch = touch_distance(self.cfg.particle_radius);
+   let cell = self.collide_cell_size();
+   let x_size = self.cfg.x_size as f32;
+   let y_size = self.cfg.y_size as f32;
 
-Existing tests are expected to keep passing — **none pin the exact force-accumulation bits**
-(force tests assert signs/zeros; exact-value tests like `collision_*`, `transform_*`, and the
-torus centroid use zero attraction; recording golden tests pin the *format*, not physics
-content). `same_seed_is_deterministic`, `deterministic_frames`, and the wasm
-`run_deterministic_check` continue to validate the new algorithm (they are self-consistency
-checks, not golden physics).
+   for buf in &mut self.collide_pair_bufs { buf.clear(); }
+   self.collide_hash.rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
 
-New tests to add:
+   let w = self.cfg.workers as usize;
+   let chunks = chunk_bounds(self.particles.len(), w);
+   // disjoint borrows, mirroring forces(): particles/hash immutable, buffers mutable
+   let (particles, hash, bufs) = (&self.particles, &self.collide_hash, &mut self.collide_pair_bufs);
+   rayon::scope(|s| {
+       for (k, &(lo, hi)) in chunks.iter().enumerate() {
+           let buf = &mut bufs[k];
+           s.spawn(move |_| {
+               hash.for_each_pair_in_range(particles, lo, hi, |i, j| {
+                   let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
+                   let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
+                   if dx * dx + dy * dy <= touch * touch {
+                       buf.push((i, j));
+                   }
+               });
+           });
+       }
+   });
 
-1. **`workers_1_is_bit_identical_to_prerefactor`** — the anchor. Before refactoring (§11 Phase 0),
-   capture the exact post-tick state (id, color_index, x, y, vx, vy) of a fixed config+seed
-   **with attraction** as a checked-in constant. After refactoring, assert `workers = 1`
-   reproduces it exactly. This proves the refactor didn't drift the `W=1` special case.
-2. **`parallel_equals_serial_chunks`** — extract the chunk body into a helper
-   `accumulate_chunk(k, lo, hi, &mut acc_k)`. Run the W-chunk computation once via `rayon::scope`
-   and once via a plain `for k in 0..W` loop over the same chunks; assert byte-identical state.
-   This is the single test that locks in "parallelism is a pure optimization."
-3. **`workers_changes_output_but_is_self_consistent`** — same config+seed, `workers = 1` vs
-   `workers = 8`: assert they differ (documents the disclaimer) AND that two `workers = 8` runs
-   are identical (determinism across parallel runs).
-4. **Config tests** (§5): default and range.
+   // resolve serially in chunk order
+   for buf in &self.collide_pair_bufs {
+       for &(i, j) in buf {
+           /* ...existing resolution body, unchanged... */
+       }
+   }
+   // existing re-wrap loop, unchanged
+   ```
 
----
+4. The resolution body (zero both velocities, separate along the center line, `d2 == 0` → +x)
+   and the re-wrap loop are copied **unchanged**.
 
-## 11. Phased execution
+### 5.3 Why it is bit-identical to post-A serial collision
 
-Do the phases **in order**. Phase 0 must finish and its numbers/snapshots committed **before**
-Phase 1 touches `forces()`.
-
-### Phase 0 — baseline, BEFORE parallelization (single-threaded code)
-
-1. **Add benchmark workloads** (concrete TOML in §12).
-2. **Add the benchmark harness** `examples/bench.rs` (native example, *not* wasm):
-   - Usage: `cargo run --release --example bench -- <ticks> <config.toml>...`.
-   - For each config: `Sim::new(cfg, seed = 1)`, run a short warm-up (e.g. 5 ticks), then time
-     `<ticks>` ticks with `std::time::Instant`, printing `ms/tick`, `ticks/sec`, final particle
-     count.
-   - Fix the seed so runs are comparable across sessions.
-3. **Record baseline numbers** for every workload into a `## Baseline (single-threaded)` section
-   at the bottom of this file (ms/tick + machine core count). These are the "before" numbers.
-4. **Capture golden snapshots** for the `workers = 1` anchor test (§10.1): pick the
-   `same_seed_is_deterministic` config (it has sources + attraction + transform), run
-   `seed = 12345` for 10 ticks, and check the full state in as the expected constant.
-   Provenance: the constant was captured from the pre-change code at commit `66158cc`
-   (the last commit before this milestone's working tree) and is embedded in
-   `workers_1_is_bit_identical_to_prerefactor`.
-
-### Phase 1 — implement the parallelization
-
-1. `cargo add rayon`.
-2. Config changes (§5) + config tests.
-3. Sim changes (§6) + `for_each_pair_in_range`.
-4. New tests (§10.1–10.3).
-5. `cargo test` and `cargo test --release` green.
-
-### Phase 2 — measure after, compare
-
-1. Re-run `cargo run --release --example bench -- ...` on the same workloads.
-2. Record the "after" numbers next to the baseline; write a one-line conclusion (faster/slower
-   per workload, and by how much). Expect near-linear speedup on force-heavy workloads bounded
-   by Amdahl's law (serial emit/hash/collide/transform remain).
-
-### Phase 3 — docs
-
-Update, in this order:
-
-- `README.md` — new `workers` key in the config schema; a short "Multi-threading & determinism"
-  note with the disclaimer (changing `workers` changes the output; `workers = 1` == the old
-  behavior).
-- `AGENTS.md` — replace non-negotiable #3 ("Do not parallelize the hot loop") with the new rule:
-  parallelize only across disjoint output buffers + fixed chunk-index reduction; `W` from
-  `cfg.workers`, never from rayon's auto-split or `num_cpus`; `workers = 1` must stay bit-identical
-  to the pre-change loop. Note `rayon` in the dependency list and the `workers` config key.
-- `ARCHITECTURE.md` — §3 (add `workers` to the `Config` sketch), §4 (validation), §5 (forces
-  now chunked + folded), §7 (determinism chain now includes fixed-reduction-order parallelism),
-  §12 (performance), and a new decision-log row (rayon + `workers` default 8 + "changing workers
-  changes output").
+`for_each_pair` = `for_each_pair_in_range(0, n)` iterates outer `i` in ascending order. Chunk `k`
+produces pairs with `i ∈ [lo_k, hi_k)` in the same inner order; iterating the buffers in chunk
+order `0..W` therefore yields the **identical pair sequence** as the serial scan. Detection reads
+positions before any resolution mutates them (all buffers are filled first), and resolution runs
+in that same sequence — so the result is byte-for-byte the same as serial. This mirrors the
+existing `parallel_equals_serial_chunks` argument for forces.
 
 ---
 
-## 12. Benchmark workloads
+## 6. Interactions & execution order
 
-`perf.toml` already covers the force-heavy case. Add these (root-level, next to `perf.toml`,
-or a `bench/` dir — your call; the harness takes explicit paths so location is flexible):
+- **B** is independent and bit-identical — safe to do first; it must not break any test.
+- **A** changes collision ordering (output change) and must regenerate the golden constant.
+- **C** is bit-identical *given* A's cell size and detection; do it after A and add its own
+  parallel==serial test.
 
-**A. Force-heavy — reuse `perf.toml`** (100k particles, dense attraction, rare collisions).
-
-**B. Collision-heavy — `collide.toml`:**
-
-```toml
-x_size = 800
-y_size = 800
-dt = 0.1
-particle_radius = 6.0
-interaction_radius_max = 12.0
-
-[[particles]]
-color = "#ff0000"
-count = 40000
-
-[[particles]]
-color = "#00ff00"
-count = 20000
-```
-
-(No attraction → isolates collision detection + resolution; 60k particles in 800×800 with
-touch distance 12 is heavily overlapping.)
-
-**C. Emission/transform-heavy — `emit_transform.toml`:**
-
-```toml
-x_size = 2000
-y_size = 2000
-dt = 0.1
-particle_radius = 2.0
-interaction_radius_max = 60.0
-
-[[particles]]
-color = "#ff0000"
-count = 2000
-
-[[particles]]
-color = "#00ff00"
-count = 2000
-
-[[particles]]
-color = "#0000ff"
-count = 0
-
-[[sources]]
-particle = "#ff0000"
-x = 1000.0
-y = 1000.0
-rate = 50.0
-
-[[sources]]
-particle = "#00ff00"
-x = 1000.0
-y = 1000.0
-rate = 50.0
-
-[[particles-attraction]]
-particle_a = "#ff0000"
-particle_b = "#00ff00"
-attraction = 0.9
-
-[[particles-transformations]]
-result = "#0000ff"
-
-[[particles-transformations.particles]]
-particle = "#ff0000"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#00ff00"
-quantity = 1
-```
-
-(Stresses `emit` + greedy `transform`/`Vec::remove` + attraction.)
-
-**D. Mixed (optional):** a moderate config combining attraction + sources + transformations at
-~10–20k particles. Define it if you want a fourth data point; A–C are the required ones.
+Recommended order: **B → A → C**, measuring after each. A and C together are efficiently
+followed by a single golden regen (B needs none).
 
 ---
 
-## 13. Risks / non-goals
+## 7. Expected wins (measure; do not trust until confirmed)
 
-- **Not** bit-identical to pre-change output for `workers > 1` (impossible; §3). Accepted and
-  documented.
-- **Not** parallelizing collision resolution, transform, or the spatial-hash rebuild this round
-  (gated on Phase 2 profiling).
-- **Not** cross-architecture bit-identity beyond what basic IEEE ops already give.
-- The fold is O(W·n) adds and the accumulator is W full-length buffers (~6.4 MB at `W=8`,
-  `n=100k`). Acceptable; if profiling later shows the fold matters, a fixed-tree fold is a
-  future, still-deterministic optimization.
+| workload | now | after B | after A | after C |
+|---|---|---|---|---|
+| `perf.toml` | ~51.6 | ~48–50 | ~20–22 | ~19–21 |
+| `collide.toml` | ~108.9 | ~108.9 (forces tiny there) | ~108.9 (A no-op) | ~25–40 |
+| `emit_transform.toml` | ~49 @ 8.5k | small | small | detection parallel, but the O(k²) coincident pile at the source point remains (out of scope) |
+
+`emit_transform.toml`'s superlinear cost is the O(k²) collision pairs *within one cell* of the
+shared source point (100 particles/tick pile up at one coordinate); A's smaller cell doesn't
+reduce a coincident pile, and it is deliberately out of scope here.
+
+> Predictions only — measured, authoritative numbers are in the tables at the bottom of
+> this file. A landed below the prediction on `perf.toml` (36.7 ms/tick vs the ~20–22
+> hoped; the serial collide scan on that config is smaller than the profile suggested).
 
 ---
 
-## Baseline (single-threaded) — fill in during Phase 0
+## 8. Tests
 
-Machine: Apple Silicon, 8 logical cores (4P + 4E), 16 GB RAM.
-`available_parallelism` reports 8. Fixed seed 1, warm-up 5 ticks, 200 timed
-ticks, release build (LTO thin, codegen-units 1).
+**Existing tests** should keep passing, with two exceptions noted below.
 
-| Workload | ms/tick | ticks/sec | machine (cores) |
-|---|---|---|---|
-| A perf.toml | 100.244 | 9.98 | 8 (M-series) |
-| B collide.toml | 150.099 | 6.66 | 8 (M-series) |
-| C emit_transform.toml | 856.529 | 1.17 | 8 (M-series) |
+New / changed:
 
-Notes: C grows to ~24.5k particles (200 ticks at rate 50×2 with a mostly-
-starved transform — the greedy match keeps retrying the oldest scattered red,
-so the rule fires only ~8 times); its cost is dominated by the dense collision
-pile at the shared source point, which stays serial.
+1. **B:** update `force_magnitude_cases` to the new `(a, d, cutoff, force_scale)` signature.
+   `workers_1_is_bit_identical_to_prerefactor` **must pass unchanged** after B (proof of no
+   output change).
+2. **A:** regenerate `workers_1_is_bit_identical_to_prerefactor` (new canonical `workers = 1`
+   state; update the provenance comment). Add a collision-coverage test: particles placed so
+   they touch **across a cell boundary** under `collide_cell_size()` must still be detected and
+   separated (guards the `cell >= touch` invariant).
+3. **C:** add `collision_detection_parallel_equals_serial` — run detection once via `rayon::scope`
+   and once via a plain `for k in 0..W` loop over the same chunks, assert identical state; this
+   locks in "parallelism is a pure optimization" for collision, exactly like the forces test.
+4. Keep `parallel_equals_serial_chunks` (forces) green; B must not disturb it.
 
-## After parallelization — fill in during Phase 2
+---
 
-Same harness, same machine, same 200 timed ticks (workers default 8).
+## 9. Docs to update
 
-| Workload | ms/tick | ticks/sec | speedup vs baseline |
-|---|---|---|---|
-| A perf.toml | 56.409 | 17.73 | 1.78× |
-| B collide.toml | 120.295 | 8.31 | 1.25× |
-| C emit_transform.toml | 541.519 | 1.85 | 1.58× |
+- **ARCHITECTURE.md** — §3 (`Sim` fields: `force_cutoff`, `collide_hash`, `collide_pair_bufs`),
+  §5 (collide step: touch-sized hash + parallel detection / serial resolution), §6 (two hashes:
+  force-sized and collision-sized; why the cell sizes differ), §12 (performance), decision log
+  (two new rows: collision-sized hash; parallel collision detection).
+- **AGENTS.md** — non-negotiables: add "collision uses its own touch-sized hash; forces uses the
+  interaction-radius-sized hash" and "parallel collision detection must merge chunk buffers in
+  chunk order to preserve the serial resolution order". Update the repo-map bullet for `sim.rs`.
+- **README.md** — only if the config surface changes (it does not; `workers` is unchanged). Add a
+  one-line performance note if desired.
 
-**Conclusion:** the force-heavy workload (perf.toml) is ~1.8× faster on this 4P+4E
-Apple-Silicon machine; the collision- and emit/transform-heavy configs gain less (1.25×,
-1.58×) because their cost sits in the serial phases (collision detection+resolution,
-transform matching, hash rebuild) per Amdahl's law. The gain is bounded well below the
-8-thread ideal by the machine's 4 efficiency cores and the serial remainder — but every
-workload is faster, determinism is preserved (workers 8 wasm == workers 8 native,
-bit-for-bit), and `workers = 1` reproduces the pre-change output exactly.
+No new crate dependencies (`rayon` is already present); no `cargo add` needed.
+
+---
+
+## 10. Phased execution
+
+### Phase 0 — re-baseline
+Run the harness and the phase test on `perf.toml`, `collide.toml`, `emit_transform.toml` and
+record numbers in the tables at the bottom of this file (before touching any code).
+
+### Phase 1 — B (bit-identical force sqrt skip)
+Implement §3. `cargo test --release` green, **including the unchanged golden test**. Record the
+`after B` number.
+
+### Phase 2 — A (collision-sized hash)
+Implement §4. Regenerate the golden constant (§8.2). Record the `after A` number.
+
+### Phase 3 — C (parallel collision detection)
+Implement §5. Add `collision_detection_parallel_equals_serial` (§8.3). Record the `after C`
+number.
+
+### Phase 4 — docs
+Update ARCHITECTURE.md and AGENTS.md (§9).
+
+---
+
+## 11. Risks / non-goals
+
+- **A changes the canonical trajectory** for configs with overlapping collisions (deterministic;
+  recording format unchanged). Regenerate the golden and note it in the docs.
+- **Resolution stays serial** — "stop + separate" mutates shared particles and is order-sensitive;
+  parallelizing it would need constraint-graph coloring and is out of scope.
+- **`emit_transform.toml`'s O(k²) coincident pile** is out of scope (a benchmark-specific dense
+  point source), as is the `wrap_pos` `fmodf` micro-opt.
+- The `512` in `collide_cell_size` is a heuristic cap (bounds the prefix-sum); it is tunable and a
+  linked-list cell build is a possible later refinement if fine grids ever matter.
+
+---
+
+## Baseline (current) — filled in during Phase 0
+
+| workload | ms/tick |
+|---|---|
+| perf.toml | 52.092 (200 ticks, 100k particles; first session 54.316) |
+| collide.toml | 119.541 (200 ticks, 60k particles; first session 116.500) |
+| emit_transform.toml | 47.414 @ 8.5k (40 ticks); 537.052 @ 24.5k (200 ticks) |
+
+## After B / A / C — filled in per phase
+
+| workload | after B | after A | after C | total speedup vs baseline |
+|---|---|---|---|---|
+| perf.toml | 54.948 | 36.684 | 29.778 | 1.75× |
+| collide.toml | 120.268 | 120.409 | 89.815 | 1.33× |
+| emit_transform.toml | 49.998 @ 8.5k | 49.145 @ 8.5k | 46.257 @ 8.5k | 1.03× (@ 8.5k); 537.1 → 445.6 @ 24.5k = 1.21× |
+
+Session protocol: release build, `bench` example, fixed seed 1, `workers` default 8.
+Baseline was re-measured in the same session as the after-columns for a like-for-like
+comparison. Run-to-run noise on this laptop is several percent; B measured
+neutral-to-slightly-slower in both sessions (perf +5.5%, collide +0.6%, emit40 +5.5% vs
+the in-session baseline) — it is kept because it is bit-identical, removes ~40% of `sqrt`
+calls on force-heavy configs, and its win/loss is machine-dependent (wasm32 has no
+hardware `sqrt`, so it should help there).
+
+**Conclusions**
+
+- **A (collision-sized hash) is the big win on `perf.toml`: 52.1 → 36.7 ms/tick** (collide
+  scan drops from ~7.6M candidate pairs to ~170k). On `collide.toml` A is a no-op (its
+  touch-sized cell was already the shared cell), exactly as predicted.
+- **C (parallel detection) recovers the collision-heavy workload: `collide.toml` 120.4 →
+  89.8 ms/tick** and shaves a further ~7 ms on `perf.toml` (36.7 → 29.8). Serial
+  resolution still bounds `emit_transform.toml`'s O(k²) coincident pile (out of scope).
+- **B measured neutral-to-slightly-slower** on this machine (see the session note above);
+  it stays as specified — bit-identical, no risk.
+- Total vs the pre-parallelization M5 build: `perf.toml` 100.2 → 29.8 ms/tick ≈ **3.4×**.
+- B/C are bit-identical (no golden change); A reordered collision resolution, so the
+  `workers_1_is_bit_identical_to_prerefactor` golden was re-captured post-A (§8.2).

@@ -81,7 +81,7 @@ TOML scoping would otherwise attach them to that table.
 | `particle_radius` | float | `2.0` | Radius used for drawing and for "touching" (collisions + transformations). |
 | `interaction_radius_max` | float | `80.0` | Max reach of an attraction rule (see below). |
 | `force_scale` | float | `1.0` | Global multiplier on all attraction forces. |
-| `workers` | int | `8` | Force-step thread chunks (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
+| `workers` | int | `8` | Thread chunks for the force step and collision detection (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
 
 ### `[[particles]]` — the colors
 
@@ -204,26 +204,35 @@ multiply that cadence without changing the physics.
 
 ## Multi-threading & determinism
 
-Since M6, the force step (the dominant cost) runs on multiple threads via [rayon], but in a
-way that keeps the *strong* determinism guarantee:
+The force step (M6) and collision *detection* (M7) run on multiple threads via [rayon], in
+a way that keeps the *strong* determinism guarantee:
 
 - The particle index range is split into `workers` contiguous chunks; each chunk writes a
-  **disjoint** accumulator buffer, and the buffers are folded in fixed chunk order. The
-  result depends only on the chunking (`workers`), never on thread count or scheduling.
+  **disjoint** buffer (force accumulators; collision pair lists), and the buffers are
+  combined in fixed chunk order (force fold; collision resolution). The result depends only
+  on the chunking (`workers`), never on thread count or scheduling.
+- Collision uses its **own touch-sized spatial hash** (cell ≈ the touch distance), separate
+  from the force-sized hash — so collision detection only scans pairs that could possibly
+  touch.
 - `integrate` and `wrap` are also parallelized, but per-particle, so they are bit-identical
   to the serial forms.
-- **`workers = 1` is byte-identical to the pre-threading behavior** — one chunk, one
-  buffer, the original accumulation order.
+- **`workers = 1` is the canonical serial decomposition of the current code** — one chunk,
+  one buffer, the original accumulation order (`workers = 1` reproduces the pre-M6 output
+  only for configs without overlapping collisions; the M7 collision hash re-captured the
+  canonical trajectory).
 
 Two consequences to know about:
 
 1. **`workers` is part of the determinism tuple.** `f32` addition is non-associative, so
    chunked accumulation reorders the additions and changes the *last bits* of the physics
-   for configs **with attraction**. Same config + same `workers` + same seed → byte-identical
-   results, on any machine, at any thread count. Different `workers` → (almost always)
-   slightly different trajectories — that's expected and fine.
-2. **Configs without attraction are unaffected** (all forces are zero, and reordering zeros
-   is still zero), and old `PTS1` recordings still play: the recording format did not change.
+   for configs **with attraction**. Same config + same `workers` + same seed →
+   byte-identical results, on any machine, at any thread count. Different `workers` →
+   (almost always) slightly different trajectories — that's expected and fine.
+2. **Two one-time physics-content changes, no format change.** The M6 chunking affected
+   only configs with attraction (zero forces reorder as zero); the M7 collision hash
+   reordered collision resolution for configs with **overlapping collisions** (even
+   attraction-less ones like `collide.toml`). Isolated collisions resolve identically.
+   Old `PTS1` recordings still play: the recording format did not change.
 
 [rayon]: https://docs.rs/rayon
 
@@ -261,11 +270,13 @@ A recording stores no `workers`, so reproducing a recording needs the config (wi
 
 ## Performance
 
-Built for speed: the force and collision steps use a toroidal spatial hash (flat,
-cache-friendly, reused across ticks), the release profile enables LTO, and the force step
-is parallelized across `workers` threads (default 8) with a deterministic fold. On a
-release build the included `perf.toml` (100k particles) runs faster than real time
-(~1.8× on an 8-logical-core M-series; measured numbers in `plan.md`):
+Built for speed: the force and collision steps use toroidal spatial hashes (flat,
+cache-friendly, reused across ticks; the collision hash is touch-sized, separate from the
+force-sized one), the release profile enables LTO, and the force step and collision
+detection are parallelized across `workers` threads (default 8) with a deterministic fold
+and chunk-order resolution. On a release build the included `perf.toml` (100k particles)
+runs faster than real time (~3.4× faster than the original single-threaded build on an
+8-logical-core M-series; measured numbers in `plan.md`):
 
 ```sh
 cargo run --release -- run perf.toml --headless /dev/null --ticks 500
