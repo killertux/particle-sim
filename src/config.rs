@@ -1,9 +1,9 @@
 //! Configuration loading and validation (`config.toml`).
 //!
-//! Parses the TOML schema from `REQUIREMENTS.md` §2 into a validated, resolved
-//! [`Config`]: colors are resolved to palette indices, defaults are applied,
-//! and every semantic constraint is checked with a clear error message.
-//! The simulation (M2) consumes [`Config`] directly.
+//! Parses `config.toml` into a validated, resolved [`Config`]: colors are
+//! resolved to palette indices, defaults are applied, and every semantic
+//! constraint is checked with a clear error message. The simulation consumes
+//! [`Config`] directly.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -54,8 +54,8 @@ impl Color {
 
     /// The raw RGB value as `0xRRGGBB`.
     ///
-    /// Used by later milestones: the recording format stores palette entries
-    /// as `0xRRGGBB` (M3) and the renderer needs RGB channels (M4).
+    /// The recording format stores palette entries as `0xRRGGBB`, and the
+    /// renderer needs RGB channels.
     pub const fn to_u32(self) -> u32 {
         self.0
     }
@@ -255,7 +255,7 @@ impl Config {
     }
 
     /// Apply every semantic validation rule to a `RawConfig` and produce the
-    /// resolved [`Config`]. Rules are listed in `plans/m1-config-loading.md`.
+    /// resolved [`Config`]. Rules are documented in `ARCHITECTURE.md` §4.
     fn resolve(raw: RawConfig) -> Result<Self, ConfigError> {
         // 1. Required, positive grid size.
         let x_size = required_positive_u32("x_size", raw.x_size)?;
@@ -289,8 +289,8 @@ impl Config {
             initial_counts.push(p.count);
         }
 
-        // 12. Palette size: the recording format (M3) stores color indices as
-        // u16, so more than 65536 colors cannot be recorded. Checked here —
+        // 12. Palette size: the recording format stores color indices as u16,
+        // so more than 65536 colors cannot be recorded. Checked here —
         // before the attraction matrix below, which is palette.len()² — so an
         // oversized palette errors out cheaply instead of allocating gigabytes.
         if palette.len() > u16::MAX as usize + 1 {

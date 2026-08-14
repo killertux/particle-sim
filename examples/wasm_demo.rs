@@ -1,4 +1,4 @@
-//! Browser demo entry point for the wasm build (M5 optional stretch).
+//! Browser demo entry point for the wasm build.
 //!
 //! Exposes the core simulation (`config` + `sim`) to JavaScript through
 //! wasm-bindgen. The page (`index.html`) drives it: it creates a sim from a

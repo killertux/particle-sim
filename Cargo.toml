@@ -11,22 +11,22 @@ rand_chacha = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.4"
 
-# M5: release-profile tuning for the ~100k-particle performance target
-# (REQUIREMENTS.md §6).
+# Release-profile tuning for the ~100k-particle performance target
+# (see ARCHITECTURE.md §12).
 [profile.release]
 lto = "thin"
 codegen-units = 1
 
-# M5 optional stretch (wasm): getrandom needs an explicit backend for
-# wasm32-unknown-unknown. This enables the wasm_js feature (crypto.getRandomValues
-# via wasm-bindgen) ONLY when building for that target, so the native build is
-# unaffected. Lets `cargo build --target wasm32-unknown-unknown --lib` compile
-# the core (config/sim/recording/rng); a full browser demo is a follow-up.
+# wasm: getrandom needs an explicit backend for wasm32-unknown-unknown. This
+# enables the wasm_js feature (crypto.getRandomValues via wasm-bindgen) ONLY
+# when building for that target, so the native build is unaffected. Lets
+# `cargo build --target wasm32-unknown-unknown --lib` compile the core
+# (config/sim/recording/rng); the browser demo lives in examples/wasm_demo.rs.
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
-# Browser demo (M5 optional stretch): examples/wasm_demo.rs exposes the core
-# sim to JS via wasm-bindgen; index.html renders it on a canvas. Dev-deps are
-# used when compiling examples, so the shipped lib/bin stay free of it.
+# Browser demo: examples/wasm_demo.rs exposes the core sim to JS via
+# wasm-bindgen; index.html renders it on a canvas. Dev-deps are used when
+# compiling examples, so the shipped lib/bin stay free of it.
 wasm-bindgen = "0.2"

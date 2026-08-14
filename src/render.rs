@@ -1,4 +1,4 @@
-//! Interactive rendering (M4): camera, toroidal wrapped-copy drawing, and the
+//! Interactive rendering: camera, toroidal wrapped-copy drawing, and the
 //! real-time `run` / replay `play` loops, all on `macroquad` 0.4.16.
 //!
 //! The pure math helpers (`Camera`, [`viewport_world_rect`],

@@ -1,10 +1,10 @@
 //! Simulation state and the deterministic per-tick update.
 //!
-//! Implements the fixed tick order from REQUIREMENTS.md §3: emit, forces,
+//! Implements the fixed tick order (see ARCHITECTURE.md §5): emit, forces,
 //! integrate, wrap, collide, transform. Particles live in a `Vec` in stable id
 //! order; the only randomness is the seeded [`Rng`] used for initial placement,
 //! so a given config + seed reproduces byte-identical states. The module is
-//! renderer- and I/O-free so M3 (recording) and M4 (rendering) reuse it as-is.
+//! renderer- and I/O-free so the recording and rendering front-ends reuse it as-is.
 
 use crate::config::Config;
 use crate::rng::Rng;
@@ -24,8 +24,7 @@ pub struct Particle {
 /// `0 <= y < y_size` (see [`wrap_pos`]).
 ///
 /// No PRNG is retained after construction: initial placement in [`Sim::new`]
-/// is the only source of randomness in the system (deliberate deviation from
-/// the M2 plan sketch, which listed an `rng` field).
+/// is the only source of randomness in the system.
 pub struct Sim {
     cfg: Config,
     /// Stable order == id order (ids only ever increase).
@@ -34,9 +33,9 @@ pub struct Sim {
     source_acc: Vec<f32>,
     tick: u64,
     next_id: u64,
-    /// Reused per-tick force accumulator (M5: no fresh `Vec` per tick).
+    /// Reused per-tick force accumulator (no fresh `Vec` per tick).
     force_acc: Vec<(f32, f32)>,
-    /// Reused collision-pair buffer (M5: no fresh `Vec` per tick).
+    /// Reused collision-pair buffer (no fresh `Vec` per tick).
     collide_pairs: Vec<(usize, usize)>,
     /// Reused flat spatial hash for the force and collide steps.
     hash: SpatialHash,
@@ -78,7 +77,7 @@ impl Sim {
     }
 
     /// Advance the simulation one tick, in the fixed order of
-    /// REQUIREMENTS.md §3: emit, forces, integrate, wrap, collide, transform.
+    /// ARCHITECTURE.md §5: emit, forces, integrate, wrap, collide, transform.
     pub fn tick(&mut self) {
         self.emit();
         self.forces();
@@ -159,8 +158,8 @@ impl Sim {
         let attraction = &self.cfg.attraction;
         let cell = self.cell_size();
 
-        // Reused buffers (M5): zero the accumulator and rebuild the hash in
-        // place instead of allocating a fresh `Vec` every tick.
+        // Reused buffers: zero the accumulator and rebuild the hash in place
+        // instead of allocating a fresh `Vec` every tick.
         self.force_acc.resize(n, (0.0, 0.0));
         self.force_acc.fill((0.0, 0.0));
         self.hash
@@ -222,7 +221,7 @@ impl Sim {
         let cell = self.cell_size();
 
         // Collect touching pairs first (the hash borrows positions immutably);
-        // the pair buffer is reused across ticks (M5).
+        // the pair buffer is reused across ticks.
         self.collide_pairs.clear();
         {
             let particles = &self.particles;
@@ -242,7 +241,7 @@ impl Sim {
             let dx = wrap_delta(self.particles[j].x - self.particles[i].x, x_size);
             let dy = wrap_delta(self.particles[j].y - self.particles[i].y, y_size);
             let d2 = dx * dx + dy * dy;
-            // Both velocities go to zero: they are touching (REQUIREMENTS §3.5).
+            // Both velocities go to zero: they are touching.
             self.particles[i].vx = 0.0;
             self.particles[i].vy = 0.0;
             self.particles[j].vx = 0.0;
@@ -372,7 +371,7 @@ pub(crate) fn wrap_pos(v: f32, size: f32) -> f32 {
 /// `dx` must be the difference of two positions in `[0, size)`, so it lies in
 /// `(-size, size)`; `rem_euclid` then reduces to one conditional add, which is
 /// bit-identical to the general form and avoids an f32 division in the hot
-/// loop (M5).
+/// loop.
 pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
     let d = if dx < 0.0 { dx + size } else { dx };
     if d > size * 0.5 { d - size } else { d }
@@ -381,7 +380,7 @@ pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
 /// Signed force magnitude along the line i→j (positive = toward j).
 ///
 /// `cutoff = interaction_radius_max * |attraction|`; strength falls off
-/// linearly to 0 at the cutoff (REQUIREMENTS.md §2.2).
+/// linearly to 0 at the cutoff (ARCHITECTURE.md §5 "Force rule").
 pub(crate) fn force_magnitude(
     attraction: f32,
     d: f32,
@@ -411,7 +410,7 @@ pub(crate) fn touch_distance(particle_radius: f32) -> f32 {
 /// Uniform spatial hash over the toroidal grid. Cell size covers the largest
 /// force cutoff, so every interacting pair shares a 3×3 cell block.
 ///
-/// M5 layout: a flat counting-sort structure (`counts` + prefix-summed
+/// Layout: a flat counting-sort structure (`counts` + prefix-summed
 /// `offsets` + `indices`) instead of `Vec<Vec<u32>>`, and the buffers are
 /// reused across rebuilds, so a tick's force + collide steps allocate nothing
 /// after warm-up. Per-cell index lists are filled by scanning particles in
@@ -1161,13 +1160,13 @@ mod tests {
         assert_eq!(sim.particles[0].x, 10.0);
     }
 
-    // --- M5: spatial-hash reuse & benchmark ---------------------------------
+    // --- spatial-hash reuse & benchmark ---------------------------------
 
     #[test]
     fn spatial_hash_rebuild_matches_fresh_build() {
         // The same particles through `build` (fresh) and `rebuild` (reused
         // buffer, twice — the no-resize reuse path) must yield identical pair
-        // lists: the M5 optimization must not change pair iteration order.
+        // lists: the buffer-reuse optimization must not change pair iteration order.
         let particles: Vec<Particle> = (0..12)
             .map(|i| Particle {
                 id: i,

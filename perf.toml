@@ -1,6 +1,6 @@
-# Performance benchmark config (M5): 100k particles, no sources or
-# transformations, so the particle count stays stable and the force + collide
-# hot path is exercised. See plans/m5-performance-compliance.md.
+# Performance benchmark config: 100k particles, no sources or transformations,
+# so the particle count stays stable and the force + collide hot path is
+# exercised. See ARCHITECTURE.md §12.
 
 x_size = 6144
 y_size = 6144

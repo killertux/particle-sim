@@ -1,6 +1,6 @@
 //! Binary recording format (`PTS1`) — write/read.
 //!
-//! Implements `REQUIREMENTS.md` §5. A recording is a little-endian header
+//! Format documented in `ARCHITECTURE.md` §8. A recording is a little-endian header
 //! (magic `"PTS1"`, version, seed, tick_count, dt, grid, radius, palette)
 //! followed by one frame per tick: a `count`, then `count ×
 //! (color_index: u16, x: f32, y: f32)`. Frames store color + position only —
@@ -686,7 +686,7 @@ count = 20
 
     #[test]
     fn golden_header_bytes() {
-        // Pins the exact on-disk layout to REQUIREMENTS §5, independent of the
+        // Pins the exact on-disk layout (ARCHITECTURE.md §8), independent of the
         // writer implementation (round-trip tests alone could not catch a
         // lockstep writer/reader field-order drift). All little-endian:
         // magic "PTS1", version 1, seed 1, tick_count 1, dt 0.5, grid 100×200,

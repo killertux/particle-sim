@@ -1,10 +1,9 @@
 //! Particle Sim — CLI entry point.
 //!
-//! M0 set up the full CLI surface, M1 added config loading, M2 wired the
-//! deterministic simulation core, and M3 added the binary recording
-//! (`run --headless <file>` writes a `PTS1` recording; `play <file>` reads it).
-//! M4 adds the interactive window: `run` without `--headless` opens a
-//! macroquad window, and `play` replays a recording in the same window.
+//! Parses the CLI (`run` / `play`) and dispatches to the appropriate front-end:
+//! `run` either writes a `PTS1` recording (`--headless <file>`) or opens the
+//! macroquad window, and `play` reads a recording and replays it. All
+//! simulation logic lives in the library crate (see ARCHITECTURE.md).
 
 mod render;
 

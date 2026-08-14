@@ -2,7 +2,7 @@
 //!
 //! A `ChaCha8Rng` seeded from a u64, used for initial particle placement and
 //! any other randomness so runs are reproducible: the same seed always yields
-//! the same sequence (REQUIREMENTS.md §7).
+//! the same sequence (ARCHITECTURE.md §7).
 
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;

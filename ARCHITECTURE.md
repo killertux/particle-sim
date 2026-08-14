@@ -1,0 +1,306 @@
+# ARCHITECTURE.md — particle-sim
+
+Detailed design and the reasoning behind it. For a gentler, behavior-oriented view see
+[`README.md`](README.md); for working-on-the-code rules see [`AGENTS.md`](AGENTS.md).
+
+---
+
+## 1. Overview
+
+`particle-sim` is a deterministic 2D particle simulator. The **core** (config, physics,
+recording, PRNG) is a pure Rust library with no rendering or CLI dependencies; three thin
+front-ends consume it:
+
+- the native **binary** (`src/main.rs` + `src/render.rs`) — CLI + a `macroquad` window;
+- the **wasm example** (`examples/wasm_demo.rs` + `index.html`) — the same core driven
+  from a browser canvas.
+
+Three properties shape every decision:
+
+1. **Determinism** — same config + seed ⇒ byte-identical state at every tick.
+2. **Headless ≡ live** — one `Sim::tick()` used by recording, window, and wasm alike.
+3. **Speed** — ~100k particles in real time on one core, without breaking (1).
+
+## 2. Crate & module layout
+
+Single crate (`particle-sim`, edition 2024) with a `lib`, a `bin`, and an `example` target.
+
+```
+src/
+  lib.rs          re-exports config, recording, rng, sim
+  config.rs       TOML → validated, resolved Config
+  sim.rs          Sim + Particle, tick pipeline, physics helpers, SpatialHash
+  recording.rs    PTS1 binary write/read
+  rng.rs          seeded ChaCha8Rng wrapper
+  main.rs         [bin] clap CLI, run/play dispatch, `mod render;`
+  render.rs       [bin] macroquad window, camera, loops
+examples/
+  wasm_demo.rs    wasm-bindgen exports over the core
+index.html        browser demo page
+example.toml      demo config
+perf.toml         100k-particle benchmark config
+```
+
+The `lib` target compiles with no `macroquad`/`clap`; `render.rs` belongs to the `bin` and
+imports the library as `particle_sim::…`.
+
+## 3. Data model
+
+### `config.rs`
+
+```rust
+pub struct Color(u32);                 // 0xRRGGBB, top byte always 0
+pub struct Config {
+    pub x_size: u32, pub y_size: u32,
+    pub dt: f32, pub particle_radius: f32,
+    pub interaction_radius_max: f32, pub force_scale: f32,
+    pub palette: Vec<Color>,           // index == color index used everywhere
+    pub initial_counts: Vec<u32>,      // parallel to palette
+    pub sources: Vec<Source>,
+    pub attraction: Vec<Vec<f32>>,     // [a][b]; missing pair == 0.0
+    pub transformations: Vec<Transformation>,
+}
+pub struct Source { pub color_index: usize, pub x: f32, pub y: f32, pub rate: f32 }
+pub struct Transformation { pub result_index: usize, pub ingredients: Vec<Ingredient> }
+pub struct Ingredient { pub color_index: usize, pub quantity: u32 }
+pub enum ConfigError { Io(std::io::Error), Parse(toml::de::Error), Invalid(String) }
+```
+
+Colors are parsed once from hex and resolved to palette indices; the simulation never
+touches hex strings again.
+
+### `sim.rs`
+
+```rust
+pub struct Particle {
+    pub id: u64, pub color_index: u32,
+    pub x: f32, pub y: f32, pub vx: f32, pub vy: f32,
+}
+pub struct Sim {
+    cfg: Config,
+    particles: Vec<Particle>,      // stable id order (ids only increase)
+    source_acc: Vec<f32>,          // per-source fractional emission remainder
+    tick: u64, next_id: u64,
+    force_acc: Vec<(f32, f32)>,    // reused per-tick force accumulator
+    collide_pairs: Vec<(usize, usize)>, // reused collision-pair buffer
+    hash: SpatialHash,             // reused spatial hash
+}
+```
+
+There is deliberately **no PRNG stored on `Sim`**: initial placement in `Sim::new` is the
+only randomness, drawn from `Rng::new(seed)` before the struct is returned. All positions
+satisfy `0 <= x < x_size` (a documented invariant maintained by wrapping).
+
+### `recording.rs` / `rng.rs`
+
+```rust
+pub struct Recording {
+    pub seed: u64, pub dt: f64, pub grid_x: u32, pub grid_y: u32,
+    pub particle_radius: f32, pub palette: Vec<Color>,
+    pub frames: Vec<Vec<RecordedParticle>>,
+}
+pub struct RecordedParticle { pub color_index: u16, pub x: f32, pub y: f32 }
+pub struct Rng(ChaCha8Rng);   // new(seed), range(lo, hi)
+```
+
+## 4. Config pipeline
+
+`config.toml` → serde `Raw*` structs (`#[serde(deny_unknown_fields)]`) → `Config::resolve`.
+
+The `Raw*` layer only enforces schema + defaults; `resolve` applies semantics and produces
+the resolved `Config`:
+
+- `x_size`/`y_size` required, `> 0`; `dt`/`particle_radius`/`interaction_radius_max`
+  finite `> 0`; `force_scale` finite.
+- At least one `[[particles]]`; colors unique.
+- `attraction` in `[-1, 1]`; pairs are symmetric and **first rule wins** for both exact and
+  reversed duplicates.
+- Sources/attractions/transformations may only reference defined colors; `rate >= 0`;
+  transformation ingredients non-empty with `quantity >= 1`.
+
+`Config` implements `Display` for a human-readable summary; `Config::from_toml`/`load` are
+the only public entry points.
+
+## 5. Simulation pipeline
+
+`Sim::tick()` runs six steps in a fixed, non-reorderable order:
+
+```
+emit → forces → integrate → wrap → collide → transform
+```
+
+1. **emit** — each source accumulates `rate`; `floor(acc)` particles spawn at the source
+   position (wrapped) with zero velocity; the fractional remainder is kept. This makes
+   fractional rates deterministic.
+2. **forces** — rebuild the spatial hash; for every unordered pair `(i, j)`, `j > i`, apply
+   equal-and-opposite acceleration into `force_acc`; then `v += a * dt`.
+3. **integrate** — `pos += v * dt`.
+4. **wrap** — `pos = wrap_pos(pos, size)` (toroidal).
+5. **collide** — rebuild the hash; for each touching pair, zero both velocities and
+   separate along the center line so the distance becomes exactly `2·particle_radius`
+   (each moves half the overlap); re-wrap afterwards.
+6. **transform** — apply reactions (below).
+
+### Force rule
+
+For colors `a`→`b` with value `A` and center distance `d`:
+
+```
+cutoff(a,b) = interaction_radius_max · |A|
+if A == 0 or d >= cutoff → no force
+else magnitude = A · force_scale · (1 − d/cutoff)   // toward neighbor if A>0, away if A<0
+```
+
+All particles have mass 1, so force is applied directly as acceleration. A particle never
+exerts force on itself; coincident pairs (`d == 0`) are skipped.
+
+### Touch, collision, transformation
+
+- **Touch distance** = `2 · particle_radius` (one global radius). Used by both collision
+  and reactions.
+- **Collision** is "stop and separate", not elastic bounce — chosen so clusters settle into
+  stable solids instead of bouncing forever.
+- **Transformation** is greedy and deterministic: for each rule in config order, build a set
+  by taking, per ingredient in order, the first unselected particle of that color that
+  touches every particle already selected. If any ingredient can't be filled, the rule has
+  no effect this tick. Otherwise the selected particles are removed and one `result`
+  particle spawns at their **toroidal centroid** (average computed via `wrap_delta`
+  relative to the first particle, so it's correct across the seam) with zero velocity.
+  A rule's output is visible to later rules in the same tick (feed-forward).
+
+## 6. Spatial hash
+
+Neighbor search is a uniform grid over the torus, used by `forces` and `collide`.
+
+- **Cell size** = `max(interaction_radius_max, 2·particle_radius)` — one grid covers both
+  the largest force cutoff and the touch distance.
+- **Layout**: a flat counting-sort structure — `counts` (per cell), `offsets`
+  (prefix sums), `indices` (particles grouped by cell), `cells` (per-particle flat cell
+  index, reused between passes). `rebuild` reuses all buffers; only grid/cell-size changes
+  reallocate. No per-tick `Vec<Vec<u32>>`.
+- **Pair iteration** (`for_each_pair`): for each particle in index order, walk its modular
+  3×3 block (`cx±1, cy±1` wrapped with `rem_euclid`) and yield neighbors with `j > i`.
+  Cell lists are filled in ascending particle-index order, so the pair order — and
+  therefore the floating-point accumulation order — is stable and identical to a fresh
+  build.
+- **Small-grid fallback**: the modular 3×3 is duplicate-free only when `nx >= 3 && ny >= 3`;
+  otherwise `for_each_pair` falls back to an O(n²) scan (small grids are cheap).
+
+## 7. Determinism chain
+
+The guarantee "same config + seed ⇒ identical state at every tick" is enforced structurally:
+
+- **Seeded PRNG** (`ChaCha8Rng`) for initial placement; nothing else is random.
+- **Stable order** — particles are a `Vec` in id order; ids only increase; `transform`
+  removal is the sole reorder and is deterministic (descending index removal).
+- **No hash-map iteration** affects state — `HashMap`/`HashSet` are only used as lookups
+  keyed by color/index during config resolution.
+- **Fixed pair order** in the force step (see §6); equal-and-opposite accumulation keeps
+  float results reproducible.
+- **No wall-clock/threading** influences state. Speed (live) and tick count (headless) only
+  decide *how many* ticks run, never *what a tick does*. The live loop uses wall-clock only
+  for cadence, which does not touch particle state.
+
+## 8. Recording format (`PTS1`, version 1)
+
+Little-endian binary. Header:
+
+| Field | Type |
+|---|---|
+| magic | 4 bytes `"PTS1"` |
+| version | u32 (`1`) |
+| seed | u64 |
+| tick_count | u64 |
+| dt | f64 |
+| grid_x | u32 |
+| grid_y | u32 |
+| particle_radius | f32 |
+| palette_len | u32 |
+| palette | `palette_len × u32` (`0xRRGGBB`) |
+
+Then `tick_count` frames, each:
+
+| Field | Type |
+|---|---|
+| count | u32 |
+| particles | `count × (color_index: u16, x: f32, y: f32)` |
+
+**Decisions:** a run of `--ticks N` records exactly N frames (state *after* each tick; the
+initial state is not stored); frames store color + position only (no velocity/id) — enough
+to replay the visuals. `read` is defensive (magic/version checks, tick/palette/frame-count
+caps, palette top-byte check, `color_index < palette.len()`) and fails with
+`InvalidData`/`UnexpectedEof` rather than panicking on corrupt input.
+
+## 9. Rendering (`src/render.rs`, binary only)
+
+- **Camera** — `zoom` (px per world unit), center kept in `[0, grid)` per axis by
+  `pan_pixels` (the torus is periodic, so wrapping the center is the same view and keeps
+  the 3×3 wrapped-copy rendering correct for arbitrary panning).
+- **Toroidal drawing** — each particle is drawn at up to 3×3 wrapped offsets that fall in
+  the viewport (`push_wrapped_copies`), so particles appear continuously across the seam.
+  A single scratch buffer is reused, so the hot path allocates nothing.
+- **Window** — `macroquad::Window::new(…)` is used directly (not `#[macroquad::main]`) so
+  headless `run` never creates a window. It blocks until the async body returns.
+- **Cadence** — `ticks_owed(acc, frame_time, speed, dt, cap)` accumulates
+  `frame_time · speed / dt` real-seconds and returns whole ticks, capped per frame; speed
+  is a pure cadence multiplier (`1/dt` ticks/sec at speed 1). Playback is identical but
+  advances frame indices instead of ticking, holding on the last frame.
+- **Shared drawing** — live and playback both feed `draw_scene` an iterator of
+  `(color_index, x, y)`, so one path renders `Particle` and `RecordedParticle` alike.
+
+## 10. CLI
+
+```
+particle-sim run <config.toml> [--seed u64] [--speed f32] [--headless <file> --ticks u64]
+particle-sim play <recording.file>
+```
+
+- `--headless` requires `--ticks`; `--ticks` is otherwise ignored (live runs until quit).
+- Seed omitted → generated via `rand::random()`, printed, then used. The sim itself only
+  consumes the resolved `u64`.
+- `play` reads + validates the recording, prints a summary, then opens the replay window.
+
+## 11. WebAssembly
+
+The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
+`Config`/`Sim` with wasm-bindgen exports (`new_sim`, `tick`, `snapshot`, `grid`, `palette`,
+`run_deterministic_check`); `index.html` renders on a 2D canvas. No `macroquad` in wasm.
+
+- `Sim` is kept behind a `thread_local!` `RefCell<Option<Sim>>` (wasm is single-threaded;
+  `Sim` is intentionally not `Send`).
+- Seeds are explicit, so the demo never needs OS entropy. `getrandom` is still compiled in
+  (via `rand`'s default `os_rng`) and is given the `wasm_js` backend under
+  `[target.wasm32-unknown-unknown.dependencies]`; `wasm-bindgen` is a dev-dependency
+  (examples only), keeping the shipped lib/bin free of it.
+
+## 12. Performance
+
+- Spatial hash keeps the force/collide steps near-linear in particle count (no O(n²)).
+- Per-tick allocation is eliminated from the hot loop: `force_acc`, `collide_pairs`, and
+  the spatial-hash buffers are reused; `wrap_delta` is branch-based (bit-identical to the
+  old `rem_euclid` form, no f32 division).
+- `[profile.release]` enables `lto = "thin"` + `codegen-units = 1`.
+- Single-threaded on purpose (see §7); the ~100k target is met on one core.
+- Benchmark: `perf.toml` (100k particles) or the `#[ignore]`d
+  `bench_ticks_per_second` test (`cargo test --release -- --ignored bench_ticks_per_second`).
+
+## 13. Decision log
+
+| Decision | Choice | Why |
+|---|---|---|
+| Language/edition | Rust, edition 2024 | Speed + safety + wasm. |
+| Crate shape | one crate, `lib` + `bin` + `example` | Core testable and renderer-free; front-ends reuse it. |
+| Rendering | `macroquad` | Lightweight, simple, wasm-capable; `bevy`/`minifb` heavier/less apt. |
+| CLI / config | `clap` (derive), `serde` + `toml` | Declarative, idiomatic, `--help` for free. |
+| PRNG | `ChaCha8Rng` seeded from u64 | Stable, reproducible, no OS entropy needed in-core. |
+| Numerics | `f32` for positions/velocities; `dt` `f64` in the file | Memory/bandwidth at 100k particles; header widened for lossless round-trip. |
+| Color | `u32` `0xRRGGBB` newtype + palette indices | Compact, hashable, matches the recording format. |
+| Attraction reach | `cutoff = interaction_radius_max · |A|` | "Smarter cutoff": stronger forces reach farther; one global scale knob. |
+| Touch | global `particle_radius`; touch = `2·radius` | One knob; simple, uniform collision/reaction semantics. |
+| Collision | stop + separate (not elastic) | Clusters settle into solids; matches the "block each other" intent. |
+| Transformation | greedy mutual-touch, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
+| Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
+| Determinism | stable order, fixed pair order, no multithreading | The product's core promise; beats raw throughput. |
+| Cell size | `max(interaction_radius_max, 2·particle_radius)` | One hash covers forces *and* collisions. |
+| Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |
+| wasm | headless core + canvas, no macroquad | Browser demo without duplicating physics; entropy avoided via explicit seeds. |
