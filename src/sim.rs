@@ -332,11 +332,7 @@ pub(crate) fn wrap_pos(v: f32, size: f32) -> f32 {
 /// Shortest signed toroidal delta in `(-size/2, size/2]`.
 pub(crate) fn wrap_delta(dx: f32, size: f32) -> f32 {
     let d = dx.rem_euclid(size);
-    if d > size * 0.5 {
-        d - size
-    } else {
-        d
-    }
+    if d > size * 0.5 { d - size } else { d }
 }
 
 /// Signed force magnitude along the line i→j (positive = toward j).
@@ -619,7 +615,11 @@ mod tests {
         assert_eq!(b.vx, 0.0);
         assert_eq!(b.vy, 0.0);
         // Separated along x to exactly touch distance.
-        assert!(((b.x - a.x).abs() - 4.0).abs() <= 1e-4, "dx = {}", b.x - a.x);
+        assert!(
+            ((b.x - a.x).abs() - 4.0).abs() <= 1e-4,
+            "dx = {}",
+            b.x - a.x
+        );
         assert_eq!(a.y, b.y);
     }
 
@@ -776,7 +776,11 @@ mod tests {
         let mut particles: Vec<Particle> = Vec::new();
         for i in 0..6 {
             let x = if i < 3 { 5.0 } else { 45.0 };
-            let y = if i < 3 { 5.0 + i as f32 } else { 45.0 + (i - 3) as f32 };
+            let y = if i < 3 {
+                5.0 + i as f32
+            } else {
+                45.0 + (i - 3) as f32
+            };
             particles.push(Particle {
                 id: i,
                 color_index: 0,
@@ -787,8 +791,22 @@ mod tests {
             });
         }
         // Two seam-straddling particles in cells (2, 0) and (0, 0).
-        particles.push(Particle { id: 6, color_index: 0, x: 98.0, y: 5.0, vx: 0.0, vy: 0.0 });
-        particles.push(Particle { id: 7, color_index: 0, x: 99.0, y: 5.0, vx: 0.0, vy: 0.0 });
+        particles.push(Particle {
+            id: 6,
+            color_index: 0,
+            x: 98.0,
+            y: 5.0,
+            vx: 0.0,
+            vy: 0.0,
+        });
+        particles.push(Particle {
+            id: 7,
+            color_index: 0,
+            x: 99.0,
+            y: 5.0,
+            vx: 0.0,
+            vy: 0.0,
+        });
 
         let hash = SpatialHash::build(&particles, 100, 100, 40.0);
         let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -839,7 +857,10 @@ mod tests {
         let dx = wrap_delta(sim.particles[1].x - sim.particles[0].x, 100.0);
         let dy = wrap_delta(sim.particles[1].y - sim.particles[0].y, 100.0);
         let d = (dx * dx + dy * dy).sqrt();
-        assert!((d - 4.0).abs() <= 1e-4, "wrapped distance after separation: {d}");
+        assert!(
+            (d - 4.0).abs() <= 1e-4,
+            "wrapped distance after separation: {d}"
+        );
         assert_eq!(sim.particles[0].vx, 0.0);
         assert_eq!(sim.particles[1].vx, 0.0);
     }

@@ -1,16 +1,20 @@
 //! Particle Sim — CLI entry point.
 //!
-//! M0 set up the full CLI surface, M1 added config loading. M2 wires the
-//! deterministic simulation core to a temporary text driver: `run` with
-//! `--seed` and `--ticks` prints per-tick particle states. The binary
-//! recording (M3) and rendering (M4) land in later milestones.
+//! M0 set up the full CLI surface, M1 added config loading, and M2 wired the
+//! deterministic simulation core to a temporary text driver. M3 adds the
+//! binary recording: `run --headless <file>` writes a `PTS1` recording and
+//! `play <file>` reads it back and prints a summary. Rendering (M4) lands in a
+//! later milestone.
 
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
 use particle_sim::config::Config;
+use particle_sim::recording::Recording;
 use particle_sim::sim::Sim;
 
 /// 2D particle simulator.
@@ -75,8 +79,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Handle `run`: validate arguments, load the config, run `--ticks` ticks, and
-/// print the deterministic per-tick state (M2 temporary text driver).
+/// Handle `run`: validate arguments, load the config, and either write a
+/// `PTS1` recording (`--headless <file>`) or print the deterministic per-tick
+/// state (temporary text driver until M4's window).
 fn cmd_run(
     config: &std::path::Path,
     seed: Option<u64>,
@@ -93,18 +98,29 @@ fn cmd_run(
             return Err("interactive mode not implemented yet (M4); pass --ticks N".to_string());
         }
     };
-    if let Some(file) = headless {
-        eprintln!(
-            "(recording not implemented until M3; --headless {} ignored)",
-            file.display()
-        );
-    }
 
     let cfg = Config::load(config).map_err(|e| e.to_string())?;
     let seed = seed.unwrap_or_else(rand::random::<u64>);
+    println!("seed {seed}");
+
+    if let Some(file) = headless {
+        // One frame per tick; the initial state (before any tick) is not stored.
+        let mut rec = Recording::new(&cfg, seed);
+        let mut sim = Sim::new(cfg, seed);
+        for _ in 0..ticks {
+            sim.tick();
+            rec.push_frame(&sim);
+        }
+        let out =
+            File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+        let mut w = BufWriter::new(out);
+        rec.write(&mut w)
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        println!("wrote {} frames to {}", rec.tick_count(), file.display());
+        return Ok(());
+    }
 
     let mut sim = Sim::new(cfg.clone(), seed);
-    println!("seed {seed}");
     print_state(&cfg, &sim);
     for _ in 0..ticks {
         sim.tick();
@@ -130,13 +146,41 @@ fn print_state(cfg: &Config, sim: &Sim) {
     }
 }
 
-/// Handle `play`: print what this playback would do.
+/// Handle `play`: read a recording and print its header summary.
 ///
-/// M0 stub — no recording is read and no window is opened yet.
+/// Replay in a window is M4; for now `play` validates the file and reports
+/// what a replay would show.
 fn cmd_play(file: &std::path::Path) -> Result<(), String> {
+    let f = File::open(file).map_err(|e| format!("cannot open {}: {e}", file.display()))?;
+    let rec = Recording::read(&mut BufReader::new(f))
+        .map_err(|e| format!("{} is not a valid recording: {e}", file.display()))?;
+
     println!("particle-sim play");
     println!("  file: {}", file.display());
-    println!("(M0 stub: playback not implemented yet)");
+    println!("  version: {}", particle_sim::recording::VERSION);
+    println!("  seed: {}", rec.seed);
+    println!("  dt: {}", rec.dt);
+    println!("  grid: {} x {}", rec.grid_x, rec.grid_y);
+    println!("  particle_radius: {}", rec.particle_radius);
+    println!(
+        "  palette ({}): {}",
+        rec.palette.len(),
+        rec.palette
+            .iter()
+            .map(|c| c.to_hex())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!("  ticks: {}", rec.tick_count());
+    match (rec.frames.first(), rec.frames.last()) {
+        (Some(first), Some(last)) => println!(
+            "  particles: first frame {} / last frame {}",
+            first.len(),
+            last.len()
+        ),
+        (Some(first), None) => println!("  particles: first frame {}", first.len()),
+        (None, _) => println!("  particles: (no frames)"),
+    }
 
     Ok(())
 }

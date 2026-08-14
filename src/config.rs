@@ -264,12 +264,15 @@ impl Config {
         // 2. Finite, positive scalar parameters; 3. force_scale finite.
         let dt = positive_finite("dt", raw.dt)?;
         let particle_radius = positive_finite("particle_radius", raw.particle_radius)?;
-        let interaction_radius_max = positive_finite("interaction_radius_max", raw.interaction_radius_max)?;
+        let interaction_radius_max =
+            positive_finite("interaction_radius_max", raw.interaction_radius_max)?;
         let force_scale = finite("force_scale", raw.force_scale)?;
 
         // 4. At least one particle color; 5. no duplicates. Build the palette.
         if raw.particles.is_empty() {
-            return Err(invalid("no [[particles]] defined (at least one particle color is required)"));
+            return Err(invalid(
+                "no [[particles]] defined (at least one particle color is required)",
+            ));
         }
         let mut palette = Vec::with_capacity(raw.particles.len());
         let mut initial_counts = Vec::with_capacity(raw.particles.len());
@@ -286,12 +289,25 @@ impl Config {
             initial_counts.push(p.count);
         }
 
+        // 12. Palette size: the recording format (M3) stores color indices as
+        // u16, so more than 65536 colors cannot be recorded. Checked here —
+        // before the attraction matrix below, which is palette.len()² — so an
+        // oversized palette errors out cheaply instead of allocating gigabytes.
+        if palette.len() > u16::MAX as usize + 1 {
+            return Err(invalid(format!(
+                "too many particle colors ({}); at most 65536 are supported (color indices are u16 in the recording format)",
+                palette.len()
+            )));
+        }
+
         // Look up a color index, erroring with a message that names the color.
         let index_of_color = |c: Color| -> Result<usize, ConfigError> {
-            index_of
-                .get(&c)
-                .copied()
-                .ok_or_else(|| invalid(format!("color {} is not defined in [[particles]]", c.to_hex())))
+            index_of.get(&c).copied().ok_or_else(|| {
+                invalid(format!(
+                    "color {} is not defined in [[particles]]",
+                    c.to_hex()
+                ))
+            })
         };
 
         // 6, 7, 8. Attraction matrix; first rule wins per unordered pair.
@@ -402,7 +418,9 @@ impl fmt::Display for Config {
             writeln!(
                 f,
                 "  [{}] {} x{}",
-                i, color.to_hex(), self.initial_counts[i]
+                i,
+                color.to_hex(),
+                self.initial_counts[i]
             )?;
         }
 
@@ -473,7 +491,9 @@ fn invalid(msg: impl Into<String>) -> ConfigError {
 fn required_positive_u32(key: &str, v: Option<u64>) -> Result<u32, ConfigError> {
     let v = v.ok_or_else(|| invalid(format!("missing required key `{key}`")))?;
     if v == 0 {
-        return Err(invalid(format!("`{key}` must be a positive integer, got {v}")));
+        return Err(invalid(format!(
+            "`{key}` must be a positive integer, got {v}"
+        )));
     }
     u32::try_from(v).map_err(|_| invalid(format!("`{key}` is too large (must fit in u32)")))
 }
@@ -579,10 +599,16 @@ color = "#ff0000"
 
     #[test]
     fn bad_hex_is_rejected() {
-        for bad in ["#zzzzzz", "ff0000", "#ff00", "#ff000", "#ff0000ff", "#ff000g", "ff0000#"] {
-            let toml = format!(
-                "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"{bad}\"\n"
-            );
+        for bad in [
+            "#zzzzzz",
+            "ff0000",
+            "#ff00",
+            "#ff000",
+            "#ff0000ff",
+            "#ff000g",
+            "ff0000#",
+        ] {
+            let toml = format!("x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"{bad}\"\n");
             assert!(
                 Config::from_toml(&toml).is_err(),
                 "should reject color {bad:?}"
@@ -636,7 +662,10 @@ rate = 1.0
 "##;
         let err = Config::from_toml(source).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
-        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+        assert!(
+            err.to_string().contains("#00ff00"),
+            "error should name the color: {err}"
+        );
 
         // Attraction referencing an undefined color.
         let attraction = r##"
@@ -653,7 +682,10 @@ attraction = 0.5
 "##;
         let err = Config::from_toml(attraction).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
-        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+        assert!(
+            err.to_string().contains("#00ff00"),
+            "error should name the color: {err}"
+        );
 
         // Transformation result referencing an undefined color.
         let transform = r##"
@@ -672,7 +704,10 @@ quantity = 1
 "##;
         let err = Config::from_toml(transform).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
-        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+        assert!(
+            err.to_string().contains("#00ff00"),
+            "error should name the color: {err}"
+        );
 
         // Ingredient referencing an undefined color.
         let ingredient = r##"
@@ -691,7 +726,10 @@ quantity = 1
 "##;
         let err = Config::from_toml(ingredient).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
-        assert!(err.to_string().contains("#00ff00"), "error should name the color: {err}");
+        assert!(
+            err.to_string().contains("#00ff00"),
+            "error should name the color: {err}"
+        );
     }
 
     #[test]
@@ -945,7 +983,11 @@ attraction = {val}
             particles_transformations: vec![],
         };
 
-        let err = Config::resolve(RawConfig { dt: f32::NAN, ..base.clone() }).unwrap_err();
+        let err = Config::resolve(RawConfig {
+            dt: f32::NAN,
+            ..base.clone()
+        })
+        .unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
         assert!(err.to_string().contains("dt"));
 
@@ -1003,5 +1045,16 @@ quantity = 4294967295
         assert_eq!(Color::from_u32(0x00ab_cdef).to_hex(), "#abcdef");
         // The top byte is masked off so the 0xRRGGBB invariant holds.
         assert_eq!(Color::from_u32(0xffab_cdef).to_u32(), 0x00ab_cdef);
+    }
+
+    #[test]
+    fn palette_over_65536_is_rejected() {
+        // One color past the u16 color-index limit of the recording format.
+        let mut toml = String::from("x_size = 10\ny_size = 10\n");
+        for i in 0..65_537u32 {
+            toml.push_str(&format!("[[particles]]\ncolor = \"#{i:06x}\"\n"));
+        }
+        let err = Config::from_toml(&toml).unwrap_err();
+        assert!(err.to_string().contains("65536"), "unexpected error: {err}");
     }
 }

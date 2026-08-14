@@ -137,6 +137,10 @@ names the offending value/color.
 11. `source.x` and `source.y` must be finite (extension over the original 10
     rules, added during implementation and recorded here per PLAN.md §5: a
     non-finite position would silently poison the simulation in M2).
+12. At most 65536 particle colors (extension, added during M3 review: the PTS1
+    recording format stores color indices as u16, so a larger palette could not be
+    recorded. Checked in `resolve` *before* the palette.len()² attraction matrix so an
+    oversized palette errors cheaply instead of allocating gigabytes).
 
 ## Steps
 

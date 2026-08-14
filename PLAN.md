@@ -99,6 +99,22 @@ added alongside each milestone's logic.
 - Round-trip test: write → read → identical.
 - **Verify**: `cargo run -- run example.toml --seed 1 --headless out.bin --ticks 100`;
   `cargo run -- play out.bin` prints a valid summary; `cargo test`.
+- **Done (2025):** `--ticks N` writes exactly N frames; the initial state (before any
+  tick) is not stored. Hand-rolled little-endian I/O, no `byteorder`. Read-time guards
+  (`InvalidData`): bad magic, version != 1, `tick_count > 10_000_000`, `palette_len` of 0
+  or > 65536 (u16 color index), palette entry with a set top byte, per-frame
+  `count > 100_000_000`, particle `color_index >= palette_len`; write rejects palettes
+  > 65536 entries and frames > u32::MAX particles. `read` does **not** `with_capacity`
+  on the frames Vec (unvalidated `tick_count` is file data) and reserves at most 4096
+  per frame (a corrupt `count` can no longer trigger a multi-GB allocation). `play`
+  prints version/seed/dt/grid/radius/palette/ticks + first/last frame counts; window
+  replay is M4.
+- **Review hardening (adversarial review, all applied):** palette > 65536 is now
+  rejected at **config load** (new validation rule 12, checked before the O(n²)
+  attraction matrix) rather than only on write — this also removes the CLI clobber
+  scenario where `File::create` truncated an existing output before `write` failed.
+  Added a golden-bytes layout pin test plus boundary/truncation/corruption tests; see
+  `plans/m3-binary-recording.md` § "Review fixes".
 
 ### M4 — Interactive rendering, camera, controls
 - Implement `main.rs` rendering with `macroquad`: draw particles, camera pan/zoom,
