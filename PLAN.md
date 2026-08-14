@@ -92,6 +92,8 @@ added alongside each milestone's logic.
   `(color_index, x, y)`).
 - Note: the PTS1 header stores `dt` as f64 (REQUIREMENTS §5) while `Config.dt` is f32;
   write `dt as f64` when recording.
+- Note: frames record the palette `color_index` (plus x, y), not the hex string the M2
+  text driver prints — `play` needs indices to index the recorded palette.
 - Wire `--headless <file>`: run `--ticks` ticks and write the recording.
 - `play <file>` reads and validates a recording (prints header/summary for now).
 - Round-trip test: write → read → identical.
@@ -109,6 +111,9 @@ added alongside each milestone's logic.
 ### M5 — Performance & final compliance
 - Tune the hot loop for ~100k+ particles (buffer reuse, release build); confirm the
   spatial hash avoids O(n²).
+- Note: `transform()` currently scans particles linearly per ingredient copy (the M2 plan
+  permitted an "equivalent neighbor scan"); revisit with the spatial hash if profiling
+  shows it in M5.
 - Optional: `wasm` browser build of the renderer (nice-to-have only).
 - Walk the full acceptance checklist in `REQUIREMENTS.md` §9.
 - **Verify**: `cargo build --release`; run at the target particle count at real time;

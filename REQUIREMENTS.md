@@ -243,3 +243,11 @@ never has to guess. Change any of them here rather than in code:
 6. **Transformation result** spawns at the centroid with zero velocity; ingredients are
    consumed greedily in config order.
 7. **Speed is a wall-clock multiplier only**; it never alters the physics.
+8. **Transform feed-forward**: transformation rules are evaluated in config order within a
+   tick, and a rule's result particle is visible to later rules in the same tick.
+9. **Toroidal centroid**: the transformation result spawns at the centroid computed via
+   shortest-path wrapping relative to the first consumed particle. The plain arithmetic
+   average of wrapped coordinates would be wrong for a touching group straddling the seam.
+10. **Collision residual overlap**: collision separation is a single pass over touching
+    pairs; in dense clusters (3+ mutually overlapping particles) a small residual overlap
+    may remain. This is deterministic and accepted.

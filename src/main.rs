@@ -1,8 +1,9 @@
 //! Particle Sim — CLI entry point.
 //!
-//! M0 set up the full CLI surface. M1 adds config loading: `run` loads and
-//! validates `config.toml` and prints a summary. The simulation, recording,
-//! and rendering land in later milestones.
+//! M0 set up the full CLI surface, M1 added config loading. M2 wires the
+//! deterministic simulation core to a temporary text driver: `run` with
+//! `--seed` and `--ticks` prints per-tick particle states. The binary
+//! recording (M3) and rendering (M4) land in later milestones.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use particle_sim::config::Config;
+use particle_sim::sim::Sim;
 
 /// 2D particle simulator.
 #[derive(Parser)]
@@ -73,37 +75,59 @@ fn main() -> ExitCode {
     }
 }
 
-/// Handle `run`: validate the arguments, load the config, and print the run
-/// parameters followed by a config summary.
+/// Handle `run`: validate arguments, load the config, run `--ticks` ticks, and
+/// print the deterministic per-tick state (M2 temporary text driver).
 fn cmd_run(
     config: &std::path::Path,
     seed: Option<u64>,
-    speed: f32,
+    _speed: f32,
     headless: Option<&std::path::Path>,
     ticks: Option<u64>,
 ) -> Result<(), String> {
     if headless.is_some() && ticks.is_none() {
         return Err("--headless requires --ticks (the number of ticks to simulate)".to_string());
     }
+    let ticks = match ticks {
+        Some(t) => t,
+        None => {
+            return Err("interactive mode not implemented yet (M4); pass --ticks N".to_string());
+        }
+    };
+    if let Some(file) = headless {
+        eprintln!(
+            "(recording not implemented until M3; --headless {} ignored)",
+            file.display()
+        );
+    }
 
     let cfg = Config::load(config).map_err(|e| e.to_string())?;
+    let seed = seed.unwrap_or_else(rand::random::<u64>);
 
-    println!("particle-sim run");
-    println!("  config:   {}", config.display());
-    println!("  seed:     {}", seed.map_or_else(|| "<generated>".to_string(), |s| s.to_string()));
-    println!("  speed:    {speed}");
-    println!(
-        "  headless: {}",
-        headless.map_or_else(|| "<window>".to_string(), |p| p.display().to_string())
-    );
-    println!(
-        "  ticks:    {}",
-        ticks.map_or_else(|| "<until quit>".to_string(), |t| t.to_string())
-    );
-    println!();
-    println!("{cfg}");
+    let mut sim = Sim::new(cfg.clone(), seed);
+    println!("seed {seed}");
+    print_state(&cfg, &sim);
+    for _ in 0..ticks {
+        sim.tick();
+        print_state(&cfg, &sim);
+    }
 
     Ok(())
+}
+
+/// Print one tick's state in a stable, diffable format.
+fn print_state(cfg: &Config, sim: &Sim) {
+    println!("tick {} count {}", sim.tick_count(), sim.particles().len());
+    for p in sim.particles() {
+        println!(
+            "{} {} {} {} {} {}",
+            p.id,
+            cfg.palette[p.color_index as usize].to_hex(),
+            p.x,
+            p.y,
+            p.vx,
+            p.vy
+        );
+    }
 }
 
 /// Handle `play`: print what this playback would do.
