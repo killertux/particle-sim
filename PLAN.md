@@ -123,6 +123,15 @@ added alongside each milestone's logic.
 - `play <file>` replays the recording in the window with the same controls.
 - **Verify**: `cargo run -- run example.toml --seed 1` shows moving particles;
   `cargo run -- play out.bin` replays; camera/keys work; `cargo test`.
+- **Done (2025):** `src/render.rs` (bin module) with `Camera` (grid-wrapped panning),
+  `viewport_world_rect`, `wrapped_copies`/`push_wrapped_copies` (torus-seam rendering,
+  tested), `View`, `draw_scene`, `handle_input`, `run_interactive`, `run_playback`.
+  Uses `macroquad::Window::new` directly (not the macro — headless must skip the
+  window). `run` ignores `--ticks` when not headless; the M2 text driver is deleted.
+  Playback **closes the window when the recording ends** (paused holds). Review
+  hardening: read-side validation of `dt`/grid/radius (M3 gap closed), f64 tick
+  accumulator, `--speed`/`dt` sanitizers, camera-wrap fix for long pans; see
+  `plans/m4-interactive-rendering.md` § "Review fixes".
 
 ### M5 — Performance & final compliance
 - Tune the hot loop for ~100k+ particles (buffer reuse, release build); confirm the

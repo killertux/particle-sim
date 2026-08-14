@@ -1,10 +1,12 @@
 //! Particle Sim — CLI entry point.
 //!
-//! M0 set up the full CLI surface, M1 added config loading, and M2 wired the
-//! deterministic simulation core to a temporary text driver. M3 adds the
-//! binary recording: `run --headless <file>` writes a `PTS1` recording and
-//! `play <file>` reads it back and prints a summary. Rendering (M4) lands in a
-//! later milestone.
+//! M0 set up the full CLI surface, M1 added config loading, M2 wired the
+//! deterministic simulation core, and M3 added the binary recording
+//! (`run --headless <file>` writes a `PTS1` recording; `play <file>` reads it).
+//! M4 adds the interactive window: `run` without `--headless` opens a
+//! macroquad window, and `play` replays a recording in the same window.
+
+mod render;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -79,77 +81,49 @@ fn main() -> ExitCode {
     }
 }
 
-/// Handle `run`: validate arguments, load the config, and either write a
-/// `PTS1` recording (`--headless <file>`) or print the deterministic per-tick
-/// state (temporary text driver until M4's window).
+/// Handle `run`: load the config, resolve the seed, and either write a `PTS1`
+/// recording (`--headless <file>`, exactly `--ticks` frames) or open the
+/// interactive window (`--ticks` is only meaningful for headless and is
+/// ignored here).
 fn cmd_run(
     config: &std::path::Path,
     seed: Option<u64>,
-    _speed: f32,
+    speed: f32,
     headless: Option<&std::path::Path>,
     ticks: Option<u64>,
 ) -> Result<(), String> {
     if headless.is_some() && ticks.is_none() {
         return Err("--headless requires --ticks (the number of ticks to simulate)".to_string());
     }
-    let ticks = match ticks {
-        Some(t) => t,
-        None => {
-            return Err("interactive mode not implemented yet (M4); pass --ticks N".to_string());
-        }
-    };
-
     let cfg = Config::load(config).map_err(|e| e.to_string())?;
     let seed = seed.unwrap_or_else(rand::random::<u64>);
     println!("seed {seed}");
 
-    if let Some(file) = headless {
-        // One frame per tick; the initial state (before any tick) is not stored.
-        let mut rec = Recording::new(&cfg, seed);
-        let mut sim = Sim::new(cfg, seed);
-        for _ in 0..ticks {
-            sim.tick();
-            rec.push_frame(&sim);
+    match headless {
+        Some(file) => {
+            let ticks = ticks.expect("headless requires --ticks (checked above)");
+            // One frame per tick; the initial state (before any tick) is not stored.
+            let mut rec = Recording::new(&cfg, seed);
+            let mut sim = Sim::new(cfg, seed);
+            for _ in 0..ticks {
+                sim.tick();
+                rec.push_frame(&sim);
+            }
+            let out =
+                File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+            let mut w = BufWriter::new(out);
+            rec.write(&mut w)
+                .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            println!("wrote {} frames to {}", rec.tick_count(), file.display());
         }
-        let out =
-            File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
-        let mut w = BufWriter::new(out);
-        rec.write(&mut w)
-            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-        println!("wrote {} frames to {}", rec.tick_count(), file.display());
-        return Ok(());
-    }
-
-    let mut sim = Sim::new(cfg.clone(), seed);
-    print_state(&cfg, &sim);
-    for _ in 0..ticks {
-        sim.tick();
-        print_state(&cfg, &sim);
+        None => render::run_interactive(cfg, seed, speed),
     }
 
     Ok(())
 }
 
-/// Print one tick's state in a stable, diffable format.
-fn print_state(cfg: &Config, sim: &Sim) {
-    println!("tick {} count {}", sim.tick_count(), sim.particles().len());
-    for p in sim.particles() {
-        println!(
-            "{} {} {} {} {} {}",
-            p.id,
-            cfg.palette[p.color_index as usize].to_hex(),
-            p.x,
-            p.y,
-            p.vx,
-            p.vy
-        );
-    }
-}
-
-/// Handle `play`: read a recording and print its header summary.
-///
-/// Replay in a window is M4; for now `play` validates the file and reports
-/// what a replay would show.
+/// Handle `play`: read and validate a recording, print its header summary, then
+/// replay it in the window.
 fn cmd_play(file: &std::path::Path) -> Result<(), String> {
     let f = File::open(file).map_err(|e| format!("cannot open {}: {e}", file.display()))?;
     let rec = Recording::read(&mut BufReader::new(f))
@@ -182,5 +156,6 @@ fn cmd_play(file: &std::path::Path) -> Result<(), String> {
         (None, _) => println!("  particles: (no frames)"),
     }
 
+    render::run_playback(rec);
     Ok(())
 }

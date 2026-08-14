@@ -127,9 +127,11 @@ impl Recording {
     ///
     /// Error cases (as `io::ErrorKind::InvalidData` with a clear message): bad
     /// magic, unsupported version, `tick_count` beyond [`MAX_TICK_COUNT`],
-    /// `palette_len` of 0 or beyond the u16 color-index limit, a palette entry
-    /// with a set top byte (0xRRGGBB invariant), a per-frame `count` beyond
-    /// [`MAX_FRAME_COUNT`], and a particle `color_index` outside the palette.
+    /// non-positive/non-finite `dt`, zero `grid_x`/`grid_y`, non-positive or
+    /// non-finite `particle_radius`, `palette_len` of 0 or beyond the u16
+    /// color-index limit, a palette entry with a set top byte (0xRRGGBB
+    /// invariant), a per-frame `count` beyond [`MAX_FRAME_COUNT`], and a
+    /// particle `color_index` outside the palette.
     pub fn read<R: Read>(r: &mut R) -> io::Result<Recording> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
@@ -153,9 +155,24 @@ impl Recording {
             )));
         }
         let dt = read_f64(r)?;
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(invalid(format!(
+                "dt {dt} must be a finite number > 0 (playback divides by it)"
+            )));
+        }
         let grid_x = read_u32(r)?;
         let grid_y = read_u32(r)?;
+        if grid_x == 0 || grid_y == 0 {
+            return Err(invalid(format!(
+                "grid {grid_x} x {grid_y} must be non-zero"
+            )));
+        }
         let particle_radius = read_f32(r)?;
+        if !particle_radius.is_finite() || particle_radius <= 0.0 {
+            return Err(invalid(format!(
+                "particle_radius {particle_radius} must be a finite number > 0"
+            )));
+        }
         let palette_len = read_u32(r)?;
         if palette_len == 0 {
             return Err(invalid(
@@ -544,6 +561,55 @@ count = 20
         let err = Recording::read(&mut &buf[..]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("tick_count"));
+    }
+
+    #[test]
+    fn rejects_nonpositive_dt() {
+        let rec = sample_recording();
+        let mut buf = Vec::new();
+        rec.write(&mut buf).unwrap();
+        // dt (f64) at 24..32: 0.0 and NaN must both be rejected.
+        buf[24..32].copy_from_slice(&0.0f64.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("dt"));
+        buf[24..32].copy_from_slice(&f64::NAN.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("dt"));
+    }
+
+    #[test]
+    fn rejects_zero_grid() {
+        let rec = sample_recording();
+        let mut buf = Vec::new();
+        rec.write(&mut buf).unwrap();
+        // grid_x at 32..36, grid_y at 36..40.
+        buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("grid"));
+        buf[32..36].copy_from_slice(&100u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&0u32.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("grid"));
+    }
+
+    #[test]
+    fn rejects_nonpositive_radius() {
+        let rec = sample_recording();
+        let mut buf = Vec::new();
+        rec.write(&mut buf).unwrap();
+        // particle_radius (f32) at 40..44.
+        buf[40..44].copy_from_slice(&0.0f32.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("radius"));
+        buf[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+        let err = Recording::read(&mut &buf[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("radius"));
     }
 
     #[test]

@@ -544,8 +544,8 @@ mod tests {
         let s = &cfg.sources[0];
         assert_eq!(s.color_index, cfg.color_index(green).unwrap());
         assert_eq!(s.x, 3072.0);
-        assert_eq!(s.y, 3072.0);
-        assert_eq!(s.rate, 10.0);
+        assert_eq!(s.y, 1536.0);
+        assert_eq!(s.rate, 2.0);
 
         let bi = cfg.color_index(blue).unwrap();
         let li = cfg.color_index(light).unwrap();

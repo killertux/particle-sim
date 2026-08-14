@@ -194,3 +194,9 @@ New tests: `zero_tick_recording_roundtrips`, `palette_len_exactly_65536_is_accep
 `read_then_write_is_byte_identical`, `golden_header_bytes` (pins the exact on-disk
 layout to REQUIREMENTS §5 — round-trip tests alone could not catch a lockstep
 writer/reader field-order drift), plus `palette_over_65536_is_rejected` in `config.rs`.
+
+**Addendum (M4 review, applied):** `read` also rejects non-finite/≤0 `dt`, zero
+`grid_x`/`grid_y`, and non-finite/≤0 `particle_radius` (`InvalidData`) — these reached
+the renderer unguarded and could produce degenerate playback geometry. Render-side
+`sanitize_dt` remains as defense against the f64→f32 cast overflow (`1e300` → `inf`,
+`1e-300` → `0.0`).
