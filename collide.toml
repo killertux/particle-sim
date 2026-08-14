@@ -1,0 +1,18 @@
+# Collision-heavy benchmark config: 60k particles in a small, dense grid with
+# a large touch distance (2 * particle_radius = 12) and no attraction, so the
+# collision detection + resolution path dominates. See plan.md §12 (workload B).
+
+x_size = 800
+y_size = 800
+dt = 0.1
+particle_radius = 6.0
+interaction_radius_max = 12.0
+force_scale = 1.0
+
+[[particles]]
+color = "#ff0000"
+count = 40000
+
+[[particles]]
+color = "#00ff00"
+count = 20000

@@ -19,7 +19,8 @@ Three properties shape every decision:
 
 1. **Determinism** — same config + seed ⇒ byte-identical state at every tick.
 2. **Headless ≡ live** — one `Sim::tick()` used by recording, window, and wasm alike.
-3. **Speed** — ~100k particles in real time on one core, without breaking (1).
+3. **Speed** — ~100k particles ~1.8× faster than the previous single-threaded build
+   (multi-threaded force step), without breaking (1).
 
 ## 2. Crate & module layout
 
@@ -36,9 +37,13 @@ src/
   render.rs       [bin] macroquad window, camera, loops
 examples/
   wasm_demo.rs    wasm-bindgen exports over the core
+  bench.rs        [native] benchmark harness over the workload configs
 index.html        browser demo page
 example.toml      demo config
-perf.toml         100k-particle benchmark config
+perf.toml         force-heavy benchmark config (100k particles)
+collide.toml      collision-heavy benchmark config
+emit_transform.toml  emit/transform-heavy benchmark config
+plan.md           multi-threading milestone plan + measured results
 ```
 
 The `lib` target compiles with no `macroquad`/`clap`; `render.rs` belongs to the `bin` and
@@ -54,6 +59,7 @@ pub struct Config {
     pub x_size: u32, pub y_size: u32,
     pub dt: f32, pub particle_radius: f32,
     pub interaction_radius_max: f32, pub force_scale: f32,
+    pub workers: u32,                  // force-step chunk count, 1..=64 (default 8)
     pub palette: Vec<Color>,           // index == color index used everywhere
     pub initial_counts: Vec<u32>,      // parallel to palette
     pub sources: Vec<Source>,
@@ -81,7 +87,8 @@ pub struct Sim {
     particles: Vec<Particle>,      // stable id order (ids only increase)
     source_acc: Vec<f32>,          // per-source fractional emission remainder
     tick: u64, next_id: u64,
-    force_acc: Vec<(f32, f32)>,    // reused per-tick force accumulator
+    force_accs: Vec<Vec<(f32, f32)>>, // one accumulator per worker chunk;
+                                      // accs[0] holds the folded result
     collide_pairs: Vec<(usize, usize)>, // reused collision-pair buffer
     hash: SpatialHash,             // reused spatial hash
 }
@@ -112,6 +119,8 @@ the resolved `Config`:
 
 - `x_size`/`y_size` required, `> 0`; `dt`/`particle_radius`/`interaction_radius_max`
   finite `> 0`; `force_scale` finite.
+- `workers` in `1..=64` (default 8). The cap bounds the accumulator memory
+  (`W × n × 2 × 4` bytes); 64 covers any realistic machine.
 - At least one `[[particles]]`; colors unique.
 - `attraction` in `[-1, 1]`; pairs are symmetric and **first rule wins** for both exact and
   reversed duplicates.
@@ -132,8 +141,14 @@ emit → forces → integrate → wrap → collide → transform
 1. **emit** — each source accumulates `rate`; `floor(acc)` particles spawn at the source
    position (wrapped) with zero velocity; the fractional remainder is kept. This makes
    fractional rates deterministic.
-2. **forces** — rebuild the spatial hash; for every unordered pair `(i, j)`, `j > i`, apply
-   equal-and-opposite acceleration into `force_acc`; then `v += a * dt`.
+2. **forces** — rebuild the spatial hash; split the outer index range `[0, n)` into
+   `workers` contiguous chunks; chunk `k` scans every unordered pair `(i, j)`, `j > i`,
+   with `i` in its range and applies equal-and-opposite acceleration into its **own**
+   accumulator `force_accs[k]` (full length `n`). The chunk buffers are disjoint, so
+   parallel vs. serial execution is bit-identical; afterwards they are folded in fixed
+   chunk order (`accs[0] += accs[1] += …`), then `v += a * dt`. The only order-sensitive
+   operation is the serial fold, so the result depends on `workers` but never on rayon's
+   pool size or scheduling.
 3. **integrate** — `pos += v * dt`.
 4. **wrap** — `pos = wrap_pos(pos, size)` (toroidal).
 5. **collide** — rebuild the hash; for each touching pair, zero both velocities and
@@ -178,17 +193,19 @@ Neighbor search is a uniform grid over the torus, used by `forces` and `collide`
   (prefix sums), `indices` (particles grouped by cell), `cells` (per-particle flat cell
   index, reused between passes). `rebuild` reuses all buffers; only grid/cell-size changes
   reallocate. No per-tick `Vec<Vec<u32>>`.
-- **Pair iteration** (`for_each_pair`): for each particle in index order, walk its modular
+- **Pair iteration** (`for_each_pair` / `for_each_pair_in_range`): for each particle in
+  index order (or, for a chunk, only outer indices `i ∈ [lo, hi)`), walk its modular
   3×3 block (`cx±1, cy±1` wrapped with `rem_euclid`) and yield neighbors with `j > i`.
-  Cell lists are filled in ascending particle-index order, so the pair order — and
-  therefore the floating-point accumulation order — is stable and identical to a fresh
-  build.
+  The `j > i` guard is what assigns each pair to the chunk of its smaller index. Cell
+  lists are filled in ascending particle-index order, so the pair order — and therefore
+  the floating-point accumulation order — is stable and identical to a fresh build.
 - **Small-grid fallback**: the modular 3×3 is duplicate-free only when `nx >= 3 && ny >= 3`;
   otherwise `for_each_pair` falls back to an O(n²) scan (small grids are cheap).
 
 ## 7. Determinism chain
 
-The guarantee "same config + seed ⇒ identical state at every tick" is enforced structurally:
+The guarantee "same config (incl. `workers`) + seed ⇒ identical state at every tick" is
+enforced structurally:
 
 - **Seeded PRNG** (`ChaCha8Rng`) for initial placement; nothing else is random.
 - **Stable order** — particles are a `Vec` in id order; ids only increase; `transform`
@@ -197,9 +214,21 @@ The guarantee "same config + seed ⇒ identical state at every tick" is enforced
   keyed by color/index during config resolution.
 - **Fixed pair order** in the force step (see §6); equal-and-opposite accumulation keeps
   float results reproducible.
-- **No wall-clock/threading** influences state. Speed (live) and tick count (headless) only
-  decide *how many* ticks run, never *what a tick does*. The live loop uses wall-clock only
-  for cadence, which does not touch particle state.
+- **Fixed-reduction-order parallelism** — the force step's only order-sensitive operation
+  is the serial chunk fold (§5), whose order is fixed and whose chunk count comes from
+  `cfg.workers`, never from rayon's pool or `num_cpus`. Thread count and scheduling are
+  therefore irrelevant to the result; `workers = 1` is the pre-threading loop exactly
+  (`workers_1_is_bit_identical_to_prerefactor`).
+- **No wall-clock** influences state. Speed (live) and tick count (headless) only decide
+  *how many* ticks run, never *what a tick does*. The live loop uses wall-clock only for
+  cadence, which does not touch particle state.
+
+Consequences of `workers`: f32 addition is non-associative, so chunked accumulation
+reorders additions and (for configs with attraction) changes the last bits of the physics
+versus the pre-threading output. That is a one-time physics-content change, not a format
+change: `PTS1`/`VERSION` is untouched, old recordings still play, configs without
+attraction are unaffected (zero forces reorder as zero), and `workers = 1` reproduces the
+old output bit-for-bit.
 
 ## 8. Recording format (`PTS1`, version 1)
 
@@ -266,8 +295,8 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 `Config`/`Sim` with wasm-bindgen exports (`new_sim`, `tick`, `snapshot`, `grid`, `palette`,
 `run_deterministic_check`); `index.html` renders on a 2D canvas. No `macroquad` in wasm.
 
-- `Sim` is kept behind a `thread_local!` `RefCell<Option<Sim>>` (wasm is single-threaded;
-  `Sim` is intentionally not `Send`).
+- `Sim` is kept behind a `thread_local!` `RefCell<Option<Sim>>` (the demo is
+  single-threaded; the core is not designed to be shared across threads).
 - Seeds are explicit, so the demo never needs OS entropy. `getrandom` is still compiled in
   (via `rand`'s default `os_rng`) and is given the `wasm_js` backend under
   `[target.wasm32-unknown-unknown.dependencies]`; `wasm-bindgen` is a dev-dependency
@@ -276,13 +305,20 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 ## 12. Performance
 
 - Spatial hash keeps the force/collide steps near-linear in particle count (no O(n²)).
-- Per-tick allocation is eliminated from the hot loop: `force_acc`, `collide_pairs`, and
+- Per-tick allocation is eliminated from the hot loop: `force_accs`, `collide_pairs`, and
   the spatial-hash buffers are reused; `wrap_delta` is branch-based (bit-identical to the
   old `rem_euclid` form, no f32 division).
+- The force step runs on `workers` threads (default 8) via the disjoint-buffer + fixed-fold
+  scheme of §5 — deterministic by construction, independent of the rayon pool size.
+  `integrate`/`wrap` use `par_iter_mut` (order-independent). `emit`, `collide`, `transform`,
+  and the hash rebuild stay serial; collision-heavy and transform-heavy configs are bounded
+  by those serial phases (Amdahl).
 - `[profile.release]` enables `lto = "thin"` + `codegen-units = 1`.
-- Single-threaded on purpose (see §7); the ~100k target is met on one core.
-- Benchmark: `perf.toml` (100k particles) or the `#[ignore]`d
-  `bench_ticks_per_second` test (`cargo test --release -- --ignored bench_ticks_per_second`).
+- Benchmark: `examples/bench.rs` over the workload configs
+  (`perf.toml` force-heavy, `collide.toml` collision-heavy, `emit_transform.toml`
+  emit/transform-heavy), or the `#[ignore]`d `bench_ticks_per_second` test
+  (`cargo test --release -- --ignored bench_ticks_per_second`). Measured baseline/after
+  numbers live in `plan.md`.
 
 ## 13. Decision log
 
@@ -300,7 +336,8 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Collision | stop + separate (not elastic) | Clusters settle into solids; matches the "block each other" intent. |
 | Transformation | greedy mutual-touch, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
 | Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
-| Determinism | stable order, fixed pair order, no multithreading | The product's core promise; beats raw throughput. |
+| Determinism | stable order, fixed pair order, fixed-reduction-order threading | The product's core promise; beats raw throughput. |
+| Threading | `rayon`, force step chunked by `workers` (default 8) into disjoint buffers + serial chunk-index fold | Speed without losing determinism: thread count/scheduling can't change the result. `workers` joins the determinism tuple; `workers = 1` == old behavior. |
 | Cell size | `max(interaction_radius_max, 2·particle_radius)` | One hash covers forces *and* collisions. |
 | Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |
 | wasm | headless core + canvas, no macroquad | Browser demo without duplicating physics; entropy avoided via explicit seeds. |

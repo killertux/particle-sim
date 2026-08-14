@@ -5,9 +5,16 @@
 //! order; the only randomness is the seeded [`Rng`] used for initial placement,
 //! so a given config + seed reproduces byte-identical states. The module is
 //! renderer- and I/O-free so the recording and rendering front-ends reuse it as-is.
+//!
+//! The force step is parallelized with rayon by splitting the outer index range
+//! into `cfg.workers` contiguous chunks, each writing a disjoint accumulator,
+//! then folding the chunk buffers in fixed chunk order (see plan.md §4). The
+//! parallel and serial executions of the same chunks are bit-identical, so the
+//! result never depends on rayon's pool size or scheduling — only on `workers`.
 
 use crate::config::Config;
 use crate::rng::Rng;
+use rayon::prelude::*;
 
 /// One particle: position, velocity, color, and a stable id.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,8 +40,9 @@ pub struct Sim {
     source_acc: Vec<f32>,
     tick: u64,
     next_id: u64,
-    /// Reused per-tick force accumulator (no fresh `Vec` per tick).
-    force_acc: Vec<(f32, f32)>,
+    /// Reused per-tick force accumulators, one per worker chunk (no fresh
+    /// `Vec` per tick). `accs[0]` holds the folded result after each tick.
+    force_accs: Vec<Vec<(f32, f32)>>,
     /// Reused collision-pair buffer (no fresh `Vec` per tick).
     collide_pairs: Vec<(usize, usize)>,
     /// Reused flat spatial hash for the force and collide steps.
@@ -42,9 +50,16 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Create a simulation from a validated config: place `initial_counts`
+    /// Create a simulation from a config (normally produced by
+    /// [`Config::from_toml`]/[`Config::load`]): place `initial_counts`
     /// particles uniformly at random (seeded), all with zero velocity.
-    pub fn new(cfg: Config, seed: u64) -> Sim {
+    ///
+    /// `workers` is normalized to `1..=64` defensively: the config's public
+    /// fields can be constructed directly, bypassing `resolve`'s validation —
+    /// zero would silently disable the force step and huge values are an OOM
+    /// hazard (W × n × 2 × 4 bytes of accumulators).
+    pub fn new(mut cfg: Config, seed: u64) -> Sim {
+        cfg.workers = cfg.workers.clamp(1, 64);
         let mut rng = Rng::new(seed);
         let mut particles = Vec::new();
         let mut next_id = 0;
@@ -64,13 +79,14 @@ impl Sim {
             }
         }
         let source_acc = vec![0.0; cfg.sources.len()];
+        let workers = cfg.workers as usize;
         Sim {
             cfg,
             particles,
             source_acc,
             tick: 0,
             next_id,
-            force_acc: Vec::new(),
+            force_accs: vec![Vec::new(); workers],
             collide_pairs: Vec::new(),
             hash: SpatialHash::default(),
         }
@@ -145,71 +161,110 @@ impl Sim {
 
     /// Tick step 2 — forces: sum pairwise attraction/repulsion via the spatial
     /// hash and update velocities (`v += force * dt`).
+    ///
+    /// The outer index range `[0, n)` is split into `workers` contiguous
+    /// chunks; chunk `k` owns particles `i ∈ [lo_k, hi_k)` and writes into its
+    /// own accumulator `force_accs[k]` (full length `n`, because its `-F`
+    /// terms land on larger-index particles in later chunks). Each chunk runs
+    /// the *same* inner pair order as a serial pass, and the buffers are
+    /// disjoint, so parallel vs. serial execution of the chunks is
+    /// bit-identical. After all chunks finish, the buffers are folded in fixed
+    /// `k` order (`accs[0] += accs[1] += …`), then velocities update. The only
+    /// order-sensitive operation is that serial fold, so the result depends on
+    /// `workers` but never on thread count or scheduling (plan.md §4).
     fn forces(&mut self) {
         let n = self.particles.len();
         if n < 2 {
             return;
         }
+        let w = self.cfg.workers as usize;
         let dt = self.cfg.dt;
         let rmax = self.cfg.interaction_radius_max;
         let force_scale = self.cfg.force_scale;
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
-        let attraction = &self.cfg.attraction;
         let cell = self.cell_size();
 
-        // Reused buffers: zero the accumulator and rebuild the hash in place
-        // instead of allocating a fresh `Vec` every tick.
-        self.force_acc.resize(n, (0.0, 0.0));
-        self.force_acc.fill((0.0, 0.0));
+        // Reused buffers: size the accumulators and rebuild the hash in place
+        // instead of allocating fresh `Vec`s every tick.
+        for buf in &mut self.force_accs {
+            buf.resize(n, (0.0, 0.0));
+        }
         self.hash
             .rebuild(&self.particles, self.cfg.x_size, self.cfg.y_size, cell);
-        let particles = &self.particles;
-        let acc = &mut self.force_acc;
-        self.hash.for_each_pair(particles, |i, j| {
-            let dx = wrap_delta(particles[j].x - particles[i].x, x_size);
-            let dy = wrap_delta(particles[j].y - particles[i].y, y_size);
-            let d2 = dx * dx + dy * dy;
-            if d2 == 0.0 {
-                return; // coincident particles: no direction, no force
+
+        // Contiguous index chunks; `w` comes from the config, never from the
+        // rayon pool size. Chunk boundaries partition [0, n). The math runs in
+        // u64 so it cannot overflow on 32-bit targets (usize = u32 on wasm32)
+        // at extreme particle counts.
+        let n_u = n as u64;
+        let w_u = w as u64;
+        let chunks: Vec<(usize, usize)> = (0..w)
+            .map(|k| {
+                let k_u = k as u64;
+                ((k_u * n_u / w_u) as usize, ((k_u + 1) * n_u / w_u) as usize)
+            })
+            .collect();
+
+        // Disjoint field borrows: each chunk gets its own accumulator, so the
+        // parallel region shares no mutable float state.
+        let ctx = ForceContext {
+            particles: &self.particles,
+            hash: &self.hash,
+            attraction: &self.cfg.attraction,
+            x_size,
+            y_size,
+            rmax,
+            force_scale,
+        };
+        let accs = &mut self.force_accs;
+        rayon::scope(|s| {
+            for (k, acc) in accs.iter_mut().enumerate() {
+                let (lo, hi) = chunks[k];
+                s.spawn(move |_| ctx.accumulate_chunk(acc, lo, hi));
             }
-            let d = d2.sqrt();
-            let a =
-                attraction[particles[i].color_index as usize][particles[j].color_index as usize];
-            let m = force_magnitude(a, d, rmax, force_scale);
-            if m == 0.0 {
-                return;
-            }
-            let inv = 1.0 / d;
-            let (ux, uy) = (dx * inv, dy * inv);
-            acc[i].0 += ux * m;
-            acc[i].1 += uy * m;
-            acc[j].0 -= ux * m;
-            acc[j].1 -= uy * m;
         });
-        for (p, &(ax, ay)) in self.particles.iter_mut().zip(acc.iter()) {
-            p.vx += ax * dt;
-            p.vy += ay * dt;
+
+        // Canonical serial fold, always in chunk order 0..W.
+        let (first, rest) = accs
+            .split_first_mut()
+            .expect("workers >= 1 (clamped in Sim::new)");
+        for other in rest {
+            for (f, o) in first.iter_mut().zip(other.iter()) {
+                f.0 += o.0;
+                f.1 += o.1;
+            }
         }
+
+        self.particles
+            .par_iter_mut()
+            .zip(first.par_iter())
+            .for_each(|(p, &(ax, ay))| {
+                p.vx += ax * dt;
+                p.vy += ay * dt;
+            });
     }
 
     /// Tick step 3 — integrate: move each particle (`pos += v * dt`).
+    ///
+    /// Per-particle math with no cross-particle dependency, so `par_iter_mut`
+    /// is bit-identical to a serial loop regardless of how rayon splits it.
     fn integrate(&mut self) {
         let dt = self.cfg.dt;
-        for p in &mut self.particles {
+        self.particles.par_iter_mut().for_each(|p| {
             p.x += p.vx * dt;
             p.y += p.vy * dt;
-        }
+        });
     }
 
     /// Tick step 4 — wrap: apply toroidal wrapping to every position.
     fn wrap_all(&mut self) {
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
-        for p in &mut self.particles {
+        self.particles.par_iter_mut().for_each(|p| {
             p.x = wrap_pos(p.x, x_size);
             p.y = wrap_pos(p.y, y_size);
-        }
+        });
     }
 
     /// Tick step 5 — collide: for each touching pair, zero both velocities and
@@ -403,6 +458,58 @@ pub(crate) fn touch_distance(particle_radius: f32) -> f32 {
     2.0 * particle_radius
 }
 
+/// Read-only inputs shared by every force chunk in one tick: the particles,
+/// the rebuilt spatial hash, the attraction matrix, and the scalar physics
+/// parameters. One context is built per tick and borrowed (disjointly from the
+/// chunk accumulators) by all spawned tasks, so each chunk runs the identical
+/// body via [`ForceContext::accumulate_chunk`].
+#[derive(Clone, Copy)]
+struct ForceContext<'a> {
+    particles: &'a [Particle],
+    hash: &'a SpatialHash,
+    attraction: &'a [Vec<f32>],
+    x_size: f32,
+    y_size: f32,
+    rmax: f32,
+    force_scale: f32,
+}
+
+impl ForceContext<'_> {
+    /// Accumulate the force pairs for outer indices `i ∈ [lo, hi)` into `acc`
+    /// (zeroed first). This is the unit of parallel work in [`Sim::forces`]:
+    /// each chunk writes a disjoint buffer, so executing the chunks in
+    /// parallel vs. in a serial `for k in 0..W` loop is bit-identical.
+    ///
+    /// The per-pair body is exactly the canonical serial body — same
+    /// `wrap_delta`, distance, attraction lookup, magnitude, and
+    /// equal-and-opposite updates.
+    fn accumulate_chunk(&self, acc: &mut [(f32, f32)], lo: usize, hi: usize) {
+        acc.fill((0.0, 0.0));
+        self.hash
+            .for_each_pair_in_range(self.particles, lo, hi, |i, j| {
+                let dx = wrap_delta(self.particles[j].x - self.particles[i].x, self.x_size);
+                let dy = wrap_delta(self.particles[j].y - self.particles[i].y, self.y_size);
+                let d2 = dx * dx + dy * dy;
+                if d2 == 0.0 {
+                    return; // coincident particles: no direction, no force
+                }
+                let d = d2.sqrt();
+                let a = self.attraction[self.particles[i].color_index as usize]
+                    [self.particles[j].color_index as usize];
+                let m = force_magnitude(a, d, self.rmax, self.force_scale);
+                if m == 0.0 {
+                    return;
+                }
+                let inv = 1.0 / d;
+                let (ux, uy) = (dx * inv, dy * inv);
+                acc[i].0 += ux * m;
+                acc[i].1 += uy * m;
+                acc[j].0 -= ux * m;
+                acc[j].1 -= uy * m;
+            });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Spatial hash (uniform grid)
 // ---------------------------------------------------------------------------
@@ -507,18 +614,33 @@ impl SpatialHash {
     ///
     /// The 3×3 modular neighbor scan is duplicate-free only when `nx >= 3`
     /// and `ny >= 3`; on smaller grids it falls back to an O(n²) pair scan.
-    fn for_each_pair<'a>(&'a self, particles: &'a [Particle], mut f: impl FnMut(usize, usize)) {
+    fn for_each_pair<'a>(&'a self, particles: &'a [Particle], f: impl FnMut(usize, usize)) {
+        self.for_each_pair_in_range(particles, 0, particles.len(), f);
+    }
+
+    /// Like [`SpatialHash::for_each_pair`], but only for outer indices
+    /// `i ∈ [lo, hi)` — the pairs whose smaller index belongs to the chunk.
+    /// Pair order within the chunk is identical to [`SpatialHash::for_each_pair`]
+    /// restricted to that outer range. The `j > i` guard is what assigns each
+    /// pair to the chunk of its smaller index and must not be dropped.
+    fn for_each_pair_in_range<'a>(
+        &'a self,
+        particles: &'a [Particle],
+        lo: usize,
+        hi: usize,
+        mut f: impl FnMut(usize, usize),
+    ) {
         let nx = self.nx as usize;
         let ny = self.ny as usize;
         if self.nx < 3 || self.ny < 3 {
-            for (i, _) in particles.iter().enumerate() {
+            for i in lo..hi {
                 for j in (i + 1)..particles.len() {
                     f(i, j);
                 }
             }
             return;
         }
-        for (i, p) in particles.iter().enumerate() {
+        for (i, p) in particles.iter().enumerate().take(hi).skip(lo) {
             let (cx, cy) = self.cell_of(p);
             for dy in -1i64..=1 {
                 for dx in -1i64..=1 {
@@ -1254,5 +1376,350 @@ mod tests {
             ticks as f64 / elapsed,
             sim.particles.len()
         );
+    }
+
+    // --- deterministic multithreading (rayon) ------------------------------
+
+    #[test]
+    fn workers_1_is_bit_identical_to_prerefactor() {
+        // Golden anchor (plan.md §10.1): the exact post-10-tick state of the
+        // same_seed_is_deterministic config (sources + attraction + transform),
+        // seed 12345, captured from the pre-parallelization code at commit
+        // 66158cc (the last commit before this milestone's working tree). A
+        // config with `workers = 1` must reproduce it byte-for-byte — that
+        // special case IS the canonical serial decomposition (one chunk
+        // [0, n), one buffer).
+        let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.5\n\n\
+                    [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.7\n\n\
+                    [[particles-transformations]]\nresult = \"#00ff00\"\n\n\
+                    [[particles-transformations.particles]]\nparticle = \"#ff0000\"\nquantity = 1\n";
+        let mut sim = Sim::new(test_config(toml), 12345);
+        for _ in 0..10 {
+            sim.tick();
+        }
+        let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
+            (10, 0, 81.24998, 3.3661985, -1.81115, 0.6886148),
+            (11, 0, 44.331707, 60.43213, -1.1060147, -2.1437929),
+            (12, 0, 27.398561, 6.672412, 0.9305978, 0.91987014),
+            (13, 0, 79.17217, 29.710907, 0.0, 0.0),
+            (14, 0, 58.383884, 62.69855, -1.976721, -0.79348063),
+            (15, 0, 52.940422, 22.069742, -0.9878837, -0.09247281),
+            (16, 0, 78.82049, 24.05064, -0.8739466, -0.012568498),
+            (17, 0, 16.199532, 70.148705, 1.9753952, -0.87831295),
+            (18, 0, 66.670135, 65.606155, -1.3660275, -0.20575781),
+            (19, 0, 64.88113, 38.96453, -2.3040109, -1.1543862),
+            (20, 0, 20.5236, 44.73373, 2.8927712, -0.58055884),
+            (21, 0, 37.090782, 15.412263, 0.8512617, 0.6375872),
+            (22, 0, 14.046839, 13.822668, 1.3094335, 1.317625),
+            (23, 0, 60.045982, 98.85262, 0.0, 0.0),
+            (24, 0, 90.54342, 52.07739, 0.039034177, -1.0109816),
+            (25, 0, 13.910523, 19.168652, 0.0, 0.0),
+            (26, 0, 3.732201, 60.648342, 1.7983922, -0.9745582),
+            (27, 0, 59.32368, 80.379875, -1.0146482, 0.85894144),
+            (28, 0, 61.61994, 95.17772, 0.0, 0.0),
+            (29, 0, 5.628553, 71.511734, 1.472319, -0.5603363),
+            (30, 1, 56.267513, 43.235016, 0.0, 0.0),
+            (31, 1, 32.98186, 36.473785, 3.2246935, 1.242409),
+            (32, 1, 6.5959682, 4.4862933, 0.56516355, 1.277704),
+            (33, 1, 43.629585, 54.471992, 0.0, 0.0),
+            (34, 1, 13.8124, 57.18682, 1.499109, -0.89043653),
+            (35, 1, 99.57303, 27.387257, 0.035262533, 0.64427376),
+            (36, 1, 40.46431, 48.654697, 0.0, 0.0),
+            (37, 1, 28.825663, 24.476116, 1.97745, 1.6102349),
+            (38, 1, 76.85898, 33.594997, -2.5231943, 0.5751778),
+            (39, 1, 20.166824, 79.63259, 1.13869, -1.488675),
+            (40, 1, 36.41648, 9.082967, 1.2490842, 2.3163385),
+            (41, 1, 80.4337, 80.92201, -1.793496, -1.0443135),
+            (42, 1, 14.5706215, 23.113808, 0.0, 0.0),
+            (43, 1, 47.80847, 42.755974, 0.0, 0.0),
+            (44, 1, 35.32258, 62.250774, 3.5217335, -2.6877565),
+            (45, 1, 76.622154, 62.116005, -3.2706828, -1.5157119),
+            (46, 1, 23.33738, 7.140887, 0.6177852, 0.86851263),
+            (47, 1, 65.604126, 95.53308, 0.0, 0.0),
+            (48, 1, 65.417274, 2.2876725, -1.4656556, 0.5429627),
+            (49, 1, 49.12736, 96.90345, 0.93530035, 0.073660105),
+            (50, 1, 50.696053, 11.564507, -0.047058515, 2.0866854),
+            (51, 1, 22.991146, 82.700455, 1.2255735, -1.164222),
+            (52, 1, 28.576183, 47.889843, 3.2148516, -0.4833409),
+            (53, 1, 93.77878, 28.002188, -0.92196953, 0.76822716),
+            (54, 1, 43.90406, 45.403233, 0.0, 0.0),
+            (55, 1, 82.7937, 28.012527, 0.0, 0.0),
+            (56, 1, 24.421087, 48.347263, 2.727394, -0.75772494),
+            (57, 1, 79.78753, 85.02584, -1.6552465, -0.6981824),
+            (58, 1, 49.399456, 31.928642, 0.370196, 3.2404046),
+            (59, 1, 64.34697, 12.439375, -1.1286784, 1.7859874),
+            (60, 0, 56.75396, 52.482628, 0.0, 0.0),
+            (61, 1, 66.309425, 7.8971615, -1.1481428, 1.1873918),
+            (62, 0, 43.39728, 49.020145, 0.0, 0.0),
+            (63, 0, 56.469414, 47.041332, 0.0, 0.0),
+            (64, 1, 47.041813, 4.9779363, 0.44420663, 1.6232789),
+            (65, 0, 48.803978, 55.801453, 0.0, 0.0),
+            (66, 1, 41.49243, 78.146126, 1.4222428, -2.3553638),
+            (67, 0, 51.466732, 44.800594, 0.0, 0.0),
+            (68, 0, 46.554195, 53.540604, 0.0, 0.0),
+            (69, 1, 22.940596, 33.656773, 1.8029222, 0.9102307),
+            (70, 0, 53.17978, 47.626263, 0.0, 0.0),
+            (71, 1, 41.644985, 9.4336815, 0.33313626, 1.4971949),
+            (72, 0, 46.805416, 46.3185, 0.0, 0.0),
+            (73, 0, 51.914215, 54.83128, 0.0, 0.0),
+            (74, 1, 65.67559, 17.736572, -0.6562738, 1.3456228),
+            (75, 0, 46.346348, 49.15967, 0.0, 0.0),
+            (76, 1, 54.40421, 70.96539, -0.09834947, -1.8258479),
+            (77, 0, 54.10582, 51.055813, 0.0, 0.0),
+            (78, 0, 49.780838, 46.59162, 0.0, 0.0),
+            (79, 1, 3.8662248, 36.864784, 0.2594174, 0.09842816),
+            (80, 0, 48.871933, 53.766296, 0.0, 0.0),
+            (81, 1, 50.872395, 38.452694, -0.009173512, 0.72456974),
+            (82, 0, 52.550682, 49.068104, 0.0, 0.0),
+            (83, 0, 48.98522, 50.881245, 0.0, 0.0),
+            (84, 1, 38.30722, 31.173252, 0.0, 0.0),
+        ];
+        assert_eq!(snapshot(&sim), expected);
+    }
+
+    #[test]
+    fn parallel_equals_serial_chunks() {
+        // The W-chunk force decomposition, executed once via rayon::scope and
+        // once via a plain serial `for k in 0..W` loop over the same chunks,
+        // must yield byte-identical velocities: parallelism is a pure
+        // optimization, not a change of physics (plan.md §10.2).
+        let cfg = test_config(
+            "x_size = 200\ny_size = 200\nworkers = 4\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 60\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 60\n\n\
+             [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.8\n",
+        );
+        let mut sim = Sim::new(cfg, 7);
+        for _ in 0..2 {
+            sim.tick(); // settle into a state with interesting positions
+        }
+
+        // Serial reference: same chunks, same helper, plain loop + fixed fold.
+        let n = sim.particles.len();
+        let w = sim.cfg.workers as usize;
+        let chunks: Vec<(usize, usize)> = (0..w).map(|k| (k * n / w, (k + 1) * n / w)).collect();
+        let dt = sim.cfg.dt;
+        let before: Vec<(f32, f32)> = sim.particles.iter().map(|p| (p.vx, p.vy)).collect();
+
+        sim.hash.rebuild(
+            &sim.particles,
+            sim.cfg.x_size,
+            sim.cfg.y_size,
+            sim.cell_size(),
+        );
+        let ctx = ForceContext {
+            particles: &sim.particles,
+            hash: &sim.hash,
+            attraction: &sim.cfg.attraction,
+            x_size: sim.cfg.x_size as f32,
+            y_size: sim.cfg.y_size as f32,
+            rmax: sim.cfg.interaction_radius_max,
+            force_scale: sim.cfg.force_scale,
+        };
+        let mut accs = vec![vec![(0.0f32, 0.0f32); n]; w];
+        for (k, acc) in accs.iter_mut().enumerate() {
+            let (lo, hi) = chunks[k];
+            ctx.accumulate_chunk(acc, lo, hi);
+        }
+        // Fold in fixed chunk order, exactly like forces().
+        let (first, rest) = accs.split_first_mut().unwrap();
+        for other in rest {
+            for (f, o) in first.iter_mut().zip(other.iter()) {
+                f.0 += o.0;
+                f.1 += o.1;
+            }
+        }
+
+        // Real parallel path: forces() rebuilds the same hash from the same
+        // particles and runs the same chunks through rayon.
+        sim.forces();
+
+        for (i, p) in sim.particles.iter().enumerate() {
+            let (ax, ay) = accs[0][i];
+            let (ex, ey) = (before[i].0 + ax * dt, before[i].1 + ay * dt);
+            assert_eq!(p.vx, ex, "particle {i} vx diverged");
+            assert_eq!(p.vy, ey, "particle {i} vy diverged");
+        }
+    }
+
+    #[test]
+    fn workers_changes_output_but_is_self_consistent() {
+        // Documents the plan.md §3 disclaimer: `workers` is part of the
+        // determinism tuple. Changing it reorders f32 additions (different
+        // rounding), so the outputs differ — but any fixed `workers` value
+        // reproduces itself exactly (plan.md §10.3).
+        let base = "x_size = 100\ny_size = 100\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
+                    [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.7\n";
+        // The top-level `workers` key must precede the table headers.
+        let mut one = Sim::new(test_config(&format!("workers = 1\n{base}")), 12345);
+        let mut eight_a = Sim::new(test_config(&format!("workers = 8\n{base}")), 12345);
+        let mut eight_b = Sim::new(test_config(&format!("workers = 8\n{base}")), 12345);
+        for _ in 0..10 {
+            one.tick();
+            eight_a.tick();
+            eight_b.tick();
+        }
+        assert_ne!(
+            snapshot(&one),
+            snapshot(&eight_a),
+            "workers = 1 and workers = 8 must produce different states"
+        );
+        assert_eq!(
+            snapshot(&eight_a),
+            snapshot(&eight_b),
+            "two runs with the same workers must be identical"
+        );
+    }
+
+    #[test]
+    fn chunked_forces_match_independent_pair_sum() {
+        // Independent oracle (review finding): accumulate forces with a raw
+        // O(n²) pair loop — no spatial hash at all — grouped by the same
+        // chunks and folded in the same order. Where the hash's pair order
+        // equals the raw loop's (small-grid fallback; or the 3×3 scan with
+        // every particle in one cell), `forces()` must match the oracle
+        // bit-for-bit. This pins the chunk partition + fold against
+        // hash-independent code, including uneven chunks and w > n.
+
+        // Case 1: small grid (nx, ny < 3) → the hash uses its O(n²) fallback,
+        // whose pair order IS the raw nested loop. Uneven chunks: 100 / 6.
+        let toml = "x_size = 100\ny_size = 100\nworkers = 6\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\ncount = 100\n\n\
+                    [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 0.8\n";
+        let cfg = test_config(toml);
+        let mut sim = Sim::new(cfg.clone(), 3);
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = (i as f32 * 37.7) % 100.0;
+            p.y = (i as f32 * 61.3) % 100.0;
+        }
+        assert_force_oracle(&cfg, &mut sim, 6);
+
+        // Case 2: more chunks than particles (w = 8 > n = 2): mostly-empty
+        // chunks must be harmless and the single pair handled exactly once.
+        let toml2 = "x_size = 100\ny_size = 100\nworkers = 8\n\n\
+                     [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+                     [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#ff0000\"\nattraction = 1.0\n";
+        let cfg2 = test_config(toml2);
+        let mut sim2 = Sim::new(cfg2.clone(), 5);
+        sim2.particles[0].x = 10.0;
+        sim2.particles[0].y = 10.0;
+        sim2.particles[1].x = 20.0;
+        sim2.particles[1].y = 10.0;
+        assert_force_oracle(&cfg2, &mut sim2, 8);
+
+        // Case 3: 3×3 scan path (nx = ny = 3) with every particle in one cell
+        // (0,0), so the scan's only non-empty cell visit yields ascending j —
+        // exactly the raw loop's inner order. 10×10 lattice, all pairs within
+        // the cutoff (max distance ≈ 31.8 < 0.9 × 40 = 36).
+        let toml3 = "x_size = 100\ny_size = 100\nworkers = 4\n\n\
+                     [[particles]]\ncolor = \"#ff0000\"\ncount = 50\n\n\
+                     [[particles]]\ncolor = \"#00ff00\"\ncount = 50\n\n\
+                     [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.9\n";
+        let cfg3 = test_config(toml3);
+        let mut sim3 = Sim::new(cfg3.clone(), 9);
+        for (i, p) in sim3.particles.iter_mut().enumerate() {
+            p.x = 10.0 + (i % 10) as f32 * 2.5;
+            p.y = 10.0 + (i / 10) as f32 * 2.5;
+        }
+        assert_force_oracle(&cfg3, &mut sim3, 4);
+    }
+
+    /// Oracle for [`chunked_forces_match_independent_pair_sum`]: run
+    /// `sim.forces()` and compare every resulting velocity against a raw O(n²)
+    /// pair accumulation grouped by the same `w` chunks and folded in the same
+    /// order (bit-for-bit). Only valid where the hash's pair order equals the
+    /// raw loop's — true for the callers above.
+    fn assert_force_oracle(cfg: &Config, sim: &mut Sim, w: usize) {
+        let n = sim.particles.len();
+        let dt = cfg.dt;
+        let x_size = cfg.x_size as f32;
+        let y_size = cfg.y_size as f32;
+        let rmax = cfg.interaction_radius_max;
+        let force_scale = cfg.force_scale;
+
+        let mut accs = vec![vec![(0.0f32, 0.0f32); n]; w];
+        for (k, acc) in accs.iter_mut().enumerate() {
+            let (lo, hi) = (k * n / w, (k + 1) * n / w);
+            for i in lo..hi {
+                for j in (i + 1)..n {
+                    let dx = wrap_delta(sim.particles[j].x - sim.particles[i].x, x_size);
+                    let dy = wrap_delta(sim.particles[j].y - sim.particles[i].y, y_size);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 == 0.0 {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let a = cfg.attraction[sim.particles[i].color_index as usize]
+                        [sim.particles[j].color_index as usize];
+                    let m = force_magnitude(a, d, rmax, force_scale);
+                    if m == 0.0 {
+                        continue;
+                    }
+                    let inv = 1.0 / d;
+                    let (ux, uy) = (dx * inv, dy * inv);
+                    acc[i].0 += ux * m;
+                    acc[i].1 += uy * m;
+                    acc[j].0 -= ux * m;
+                    acc[j].1 -= uy * m;
+                }
+            }
+        }
+        let (first, rest) = accs.split_first_mut().unwrap();
+        for other in rest {
+            for (f, o) in first.iter_mut().zip(other.iter()) {
+                f.0 += o.0;
+                f.1 += o.1;
+            }
+        }
+
+        sim.forces();
+        for (i, p) in sim.particles.iter().enumerate() {
+            assert_eq!(p.vx, first[i].0 * dt, "particle {i} vx (workers {w})");
+            assert_eq!(p.vy, first[i].1 * dt, "particle {i} vy (workers {w})");
+        }
+    }
+
+    #[test]
+    fn sim_tolerates_unvalidated_workers_zero() {
+        // `Config` fields are public, so a library consumer can construct a
+        // config directly and bypass `resolve`'s 1..=64 check. Sim::new must
+        // normalize `workers` (zero would silently disable the force step;
+        // huge values are an OOM hazard) — here it must behave exactly like
+        // workers = 1.
+        let base = Config {
+            x_size: 100,
+            y_size: 100,
+            dt: 0.1,
+            particle_radius: 2.0,
+            interaction_radius_max: 80.0,
+            force_scale: 1.0,
+            workers: 0,
+            palette: vec![
+                crate::config::Color::parse("#ff0000").unwrap(),
+                crate::config::Color::parse("#00ff00").unwrap(),
+            ],
+            initial_counts: vec![30, 30],
+            sources: vec![],
+            attraction: vec![vec![0.0, 0.7], vec![0.7, 0.0]],
+            transformations: vec![],
+        };
+        let mut clamped = Sim::new(
+            Config {
+                workers: 0,
+                ..base.clone()
+            },
+            1,
+        );
+        let mut w1 = Sim::new(Config { workers: 1, ..base }, 1);
+        for _ in 0..3 {
+            clamped.tick();
+            w1.tick();
+        }
+        assert_eq!(snapshot(&clamped), snapshot(&w1));
     }
 }

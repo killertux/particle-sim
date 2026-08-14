@@ -96,6 +96,8 @@ struct RawConfig {
     interaction_radius_max: f32,
     #[serde(default = "default_force_scale")]
     force_scale: f32,
+    #[serde(default = "default_workers")]
+    workers: u32,
     #[serde(default)]
     particles: Vec<RawParticle>,
     #[serde(default)]
@@ -158,6 +160,9 @@ fn default_interaction_radius_max() -> f32 {
 fn default_force_scale() -> f32 {
     1.0
 }
+fn default_workers() -> u32 {
+    8
+}
 
 // ---------------------------------------------------------------------------
 // Resolved types
@@ -173,6 +178,10 @@ pub struct Config {
     pub particle_radius: f32,
     pub interaction_radius_max: f32,
     pub force_scale: f32,
+    /// Force-accumulation chunk count (1..=64). Part of the determinism input
+    /// tuple: changing it changes the output for configs with attraction
+    /// (see plan.md §3).
+    pub workers: u32,
     pub palette: Vec<Color>,
     /// Initial particle counts, parallel to `palette`.
     pub initial_counts: Vec<u32>,
@@ -267,6 +276,16 @@ impl Config {
         let interaction_radius_max =
             positive_finite("interaction_radius_max", raw.interaction_radius_max)?;
         let force_scale = finite("force_scale", raw.force_scale)?;
+
+        // 3b. Workers: the force step is chunked into this many accumulators,
+        // so a runaway value is an OOM hazard (W × n × 2 × 4 bytes).
+        if !(1..=64).contains(&raw.workers) {
+            return Err(invalid(format!(
+                "`workers` must be in 1..=64, got {}",
+                raw.workers
+            )));
+        }
+        let workers = raw.workers;
 
         // 4. At least one particle color; 5. no duplicates. Build the palette.
         if raw.particles.is_empty() {
@@ -395,6 +414,7 @@ impl Config {
             particle_radius,
             interaction_radius_max,
             force_scale,
+            workers,
             palette,
             initial_counts,
             sources,
@@ -412,6 +432,7 @@ impl fmt::Display for Config {
         writeln!(f, "particle radius: {}", self.particle_radius)?;
         writeln!(f, "interaction max: {}", self.interaction_radius_max)?;
         writeln!(f, "force scale:     {}", self.force_scale)?;
+        writeln!(f, "workers:         {}", self.workers)?;
 
         writeln!(f, "palette:")?;
         for (i, &color) in self.palette.iter().enumerate() {
@@ -534,6 +555,8 @@ mod tests {
         assert_eq!(cfg.interaction_radius_max, 80.0);
         assert_eq!(cfg.force_scale, 1.0);
 
+        assert_eq!(cfg.workers, 8); // example.toml omits workers -> default
+
         let blue = Color::parse("#1908ab").unwrap();
         let light = Color::parse("#458ee7").unwrap();
         let green = Color::parse("#b0fb65").unwrap();
@@ -583,6 +606,7 @@ color = "#ff0000"
         assert_eq!(cfg.particle_radius, 2.0);
         assert_eq!(cfg.interaction_radius_max, 80.0);
         assert_eq!(cfg.force_scale, 1.0);
+        assert_eq!(cfg.workers, 8); // missing key -> default
         assert_eq!(cfg.palette, vec![Color::parse("#ff0000").unwrap()]);
         assert_eq!(cfg.initial_counts, vec![0]);
         assert!(cfg.sources.is_empty());
@@ -965,6 +989,48 @@ attraction = {val}
     }
 
     #[test]
+    fn workers_defaults_to_8() {
+        // Missing key -> 8; explicit value -> used as-is.
+        let toml = "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert_eq!(Config::from_toml(toml).unwrap().workers, 8);
+
+        let toml = "x_size = 10\ny_size = 10\nworkers = 2\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert_eq!(Config::from_toml(toml).unwrap().workers, 2);
+    }
+
+    #[test]
+    fn workers_out_of_range_is_rejected() {
+        // Out-of-range values are rejected by validation (ConfigError::Invalid).
+        for val in ["0", "65", "1000"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\nworkers = {val}\n\n[[particles]]\ncolor = \"#ff0000\"\n"
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for workers {val}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("workers"),
+                "error should name the field: {err}"
+            );
+        }
+        // A negative value is caught even earlier, by the u32 schema.
+        let toml = "x_size = 10\ny_size = 10\nworkers = -1\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert!(Config::from_toml(toml).is_err());
+        // Boundaries are accepted.
+        for val in ["1", "64"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\nworkers = {val}\n\n[[particles]]\ncolor = \"#ff0000\"\n"
+            );
+            assert_eq!(
+                Config::from_toml(&toml).unwrap().workers,
+                val.parse().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn non_finite_values_rejected_via_direct_construction() {
         // The `toml` crate rejects non-finite literals at parse time, so the
         // finiteness checks are only exercisable by building RawConfig
@@ -977,6 +1043,7 @@ attraction = {val}
             particle_radius: 2.0,
             interaction_radius_max: 80.0,
             force_scale: 1.0,
+            workers: 8,
             particles: vec![RawParticle { color, count: 1 }],
             sources: vec![],
             particles_attraction: vec![],

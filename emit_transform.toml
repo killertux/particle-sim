@@ -1,0 +1,50 @@
+# Emission/transform-heavy benchmark config: two point emitters feed a
+# 1-red + 1-green -> blue transformation at the same point, stressing emit,
+# greedy transform matching, and Vec::remove. See plan.md §12 (workload C).
+
+x_size = 2000
+y_size = 2000
+dt = 0.1
+particle_radius = 2.0
+interaction_radius_max = 60.0
+force_scale = 1.0
+
+[[particles]]
+color = "#ff0000"
+count = 2000
+
+[[particles]]
+color = "#00ff00"
+count = 2000
+
+[[particles]]
+color = "#0000ff"
+count = 0
+
+[[sources]]
+particle = "#ff0000"
+x = 1000.0
+y = 1000.0
+rate = 50.0
+
+[[sources]]
+particle = "#00ff00"
+x = 1000.0
+y = 1000.0
+rate = 50.0
+
+[[particles-attraction]]
+particle_a = "#ff0000"
+particle_b = "#00ff00"
+attraction = 0.9
+
+[[particles-transformations]]
+result = "#0000ff"
+
+[[particles-transformations.particles]]
+particle = "#ff0000"
+quantity = 1
+
+[[particles-transformations.particles]]
+particle = "#00ff00"
+quantity = 1

@@ -68,6 +68,8 @@ with `--seed <n>` to reproduce that run.
 ## The config file
 
 The whole simulation is one TOML file. Every key is optional unless marked **(required)**.
+Top-level keys (including `workers`) must appear **before** the first `[[table]]` header —
+TOML scoping would otherwise attach them to that table.
 
 ### Top-level keys
 
@@ -79,6 +81,7 @@ The whole simulation is one TOML file. Every key is optional unless marked **(re
 | `particle_radius` | float | `2.0` | Radius used for drawing and for "touching" (collisions + transformations). |
 | `interaction_radius_max` | float | `80.0` | Max reach of an attraction rule (see below). |
 | `force_scale` | float | `1.0` | Global multiplier on all attraction forces. |
+| `workers` | int | `8` | Force-step thread chunks (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
 
 ### `[[particles]]` — the colors
 
@@ -186,7 +189,9 @@ Each tick runs in a fixed order:
 
 1. **Emit** — sources spawn particles.
 2. **Forces** — every particle sums the attraction/repulsion of nearby particles (using a
-   spatial hash, never comparing all pairs) and updates its velocity.
+   spatial hash, never comparing all pairs) and updates its velocity. This step is split
+   across `workers` threads, each accumulating into its own buffer, then folded in a fixed
+   order — so the result is deterministic regardless of thread scheduling.
 3. **Integrate** — particles move.
 4. **Wrap** — toroidal wrapping.
 5. **Collide** — touching particles stop and separate so they no longer overlap.
@@ -194,6 +199,33 @@ Each tick runs in a fixed order:
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
 multiply that cadence without changing the physics.
+
+---
+
+## Multi-threading & determinism
+
+Since M6, the force step (the dominant cost) runs on multiple threads via [rayon], but in a
+way that keeps the *strong* determinism guarantee:
+
+- The particle index range is split into `workers` contiguous chunks; each chunk writes a
+  **disjoint** accumulator buffer, and the buffers are folded in fixed chunk order. The
+  result depends only on the chunking (`workers`), never on thread count or scheduling.
+- `integrate` and `wrap` are also parallelized, but per-particle, so they are bit-identical
+  to the serial forms.
+- **`workers = 1` is byte-identical to the pre-threading behavior** — one chunk, one
+  buffer, the original accumulation order.
+
+Two consequences to know about:
+
+1. **`workers` is part of the determinism tuple.** `f32` addition is non-associative, so
+   chunked accumulation reorders the additions and changes the *last bits* of the physics
+   for configs **with attraction**. Same config + same `workers` + same seed → byte-identical
+   results, on any machine, at any thread count. Different `workers` → (almost always)
+   slightly different trajectories — that's expected and fine.
+2. **Configs without attraction are unaffected** (all forces are zero, and reordering zeros
+   is still zero), and old `PTS1` recordings still play: the recording format did not change.
+
+[rayon]: https://docs.rs/rayon
 
 ---
 
@@ -210,9 +242,11 @@ position are stored (not velocity or ids) — enough to replay the visuals exact
 ## Determinism
 
 Given the same config and seed, the particle states at every tick are byte-identical —
-whether you run live or headless, at any speed. The only randomness is the seeded PRNG
-used for initial placement; nothing depends on wall-clock time, hash-map order, or thread
-scheduling. Two same-seed headless recordings are byte-for-byte identical:
+whether you run live or headless, at any speed, on any machine. **`workers` is part of the
+tuple**: same config *including `workers`* + same seed ⇒ identical state. The only
+randomness is the seeded PRNG used for initial placement; nothing depends on wall-clock
+time, hash-map order, or thread scheduling. Two same-seed headless recordings are
+byte-for-byte identical:
 
 ```sh
 cargo run --release -- run example.toml --seed 7 --headless a.bin --ticks 100
@@ -220,16 +254,28 @@ cargo run --release -- run example.toml --seed 7 --headless b.bin --ticks 100
 cmp a.bin b.bin   # no output = identical
 ```
 
+A recording stores no `workers`, so reproducing a recording needs the config (with its
+`workers` value) plus the seed — not the seed alone (see "Multi-threading & determinism").
+
 ---
 
 ## Performance
 
 Built for speed: the force and collision steps use a toroidal spatial hash (flat,
-cache-friendly, reused across ticks), and the release profile enables LTO. On a release
-build the included `perf.toml` (100k particles) runs comfortably in real time on one core:
+cache-friendly, reused across ticks), the release profile enables LTO, and the force step
+is parallelized across `workers` threads (default 8) with a deterministic fold. On a
+release build the included `perf.toml` (100k particles) runs faster than real time
+(~1.8× on an 8-logical-core M-series; measured numbers in `plan.md`):
 
 ```sh
 cargo run --release -- run perf.toml --headless /dev/null --ticks 500
+```
+
+To benchmark the included workloads (`perf.toml` force-heavy, `collide.toml`
+collision-heavy, `emit_transform.toml` emit/transform-heavy):
+
+```sh
+cargo run --release --example bench -- 200 perf.toml collide.toml emit_transform.toml
 ```
 
 ---
@@ -279,7 +325,9 @@ and a built-in determinism check.
 | `src/lib.rs` + `src/{config,sim,recording,rng}.rs` | The core library: config, physics, recording, PRNG. |
 | `src/main.rs` + `src/render.rs` | The CLI and the `macroquad` window/playback. |
 | `examples/wasm_demo.rs` + `index.html` | The browser demo. |
-| `example.toml`, `perf.toml` | Demo and benchmark configs. |
+| `examples/bench.rs` | Benchmark harness for the workload configs. |
+| `example.toml`, `perf.toml`, `collide.toml`, `emit_transform.toml` | Demo and benchmark configs. |
+| `plan.md` | The multi-threading milestone plan + measured results. |
 
 Deeper detail — data model, algorithms, and the reasoning behind every decision — is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md). If you're about to edit the code, read

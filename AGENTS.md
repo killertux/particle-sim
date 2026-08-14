@@ -21,6 +21,7 @@ cargo test --release -- --ignored bench_ticks_per_second   # 100k-particle bench
 cargo run -- run example.toml                    # live window
 cargo run -- run example.toml --seed 42 --headless out.bin --ticks 1000
 cargo run -- play out.bin
+cargo run --release --example bench -- 200 perf.toml collide.toml emit_transform.toml
 ```
 
 The wasm demo (headless core only):
@@ -43,8 +44,10 @@ python3 -m http.server   # open index.html
 | `src/main.rs` | clap CLI (`run`/`play`) + dispatch. `mod render;`. |
 | `src/render.rs` | macroquad window: `Camera`, drawing, `run_interactive`, `run_playback`. |
 | `examples/wasm_demo.rs` | wasm-bindgen exports over the core (`new_sim`, `tick`, `snapshot`, …). |
+| `examples/bench.rs` | Benchmark harness (`bench <ticks> <config.toml>...`), fixed seed 1. |
 | `index.html` | Browser demo page. |
-| `example.toml`, `perf.toml` | Demo config and 100k-particle benchmark config. |
+| `example.toml`, `perf.toml`, `collide.toml`, `emit_transform.toml` | Demo config; benchmark workloads (force / collision / emit+transform heavy). |
+| `plan.md` | Multi-threading milestone plan + measured baseline/after tables. |
 
 `src/render.rs` is part of the **binary**, not the library: `main.rs` declares
 `mod render;` and it `use`s the library crate as `particle_sim::…`. The library itself has
@@ -54,9 +57,9 @@ no rendering or CLI dependencies.
 
 Breaking any of these breaks the product's core promise. Tests encode most of them.
 
-1. **Determinism is sacred.** Same config + seed → byte-identical particle states at every
-   tick, live or headless, any speed. The only randomness is `Rng` (seeded
-   `ChaCha8Rng`) used in `Sim::new` for initial placement.
+1. **Determinism is sacred.** Same config **including `workers`** + seed → byte-identical
+   particle states at every tick, live or headless, any speed, any machine. The only
+   randomness is `Rng` (seeded `ChaCha8Rng`) used in `Sim::new` for initial placement.
    - Particles live in a `Vec` in **stable id order** (ids only increase). Never reorder
      them except the documented `transform` removal.
    - Never iterate a `HashMap`/`HashSet` to decide state. Use only as a lookup keyed by
@@ -69,9 +72,24 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
      **pair iteration order must stay fixed** (see the spatial-hash tests).
 2. **The tick order is fixed** and must not change: `emit → forces → integrate → wrap →
    collide → transform` (see `Sim::tick`). Changing it changes every recording.
-3. **Do not parallelize the hot loop.** The equal-and-opposite accumulation is inherently
-   order-dependent; naive multithreading breaks determinism. The ~100k target is met
-   single-threaded.
+3. **Parallelize only across disjoint output buffers + a fixed chunk-index reduction.**
+   The force step is chunked into `cfg.workers` contiguous index ranges; each chunk writes
+   its **own** accumulator (`force_accs[k]`, disjoint) and runs the same inner pair order,
+   then the buffers are folded **in chunk order** (`accs[0] += accs[1] += …`). This is
+   deterministic by construction: parallel vs. serial execution of the chunks is
+   bit-identical (`parallel_equals_serial_chunks` pins it), so the result never depends on
+   rayon's pool size or scheduling.
+   - `W` must come from `cfg.workers` — **never** from rayon's auto-split
+     (`par_iter`/`par_chunks` over an accumulator), `num_cpus`, or the pool size. Auto-split
+     would size the split to the machine and reintroduce machine dependence.
+   - **`workers = 1` must stay bit-identical to the pre-threading loop**
+     (`workers_1_is_bit_identical_to_prerefactor` pins the golden state). One chunk, one
+     buffer, no fold.
+   - `integrate`/`wrap` may use `par_iter_mut` (per-particle, order-independent); `emit`,
+     `collide`, `transform`, and the spatial-hash rebuild stay serial.
+   - Changing `workers` changes the output for configs with attraction (f32 addition is
+     non-associative); it is part of the determinism tuple. Configs without attraction are
+     unaffected.
 4. **`wrap_delta`'s convention is pinned by tests.** `wrap_delta(dx, size)` returns the
    shortest signed toroidal delta in `(-size/2, size/2]`, and `wrap_delta(-half) == +half`.
    Its branch-based form in `sim.rs` is deliberately bit-identical to the old
@@ -93,7 +111,8 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
 Add crates with `cargo add` (latest version), per project convention. The only sanctioned
 hand-edits to `Cargo.toml` are `[profile.release]` and `[target.*]` settings (e.g. the
 `getrandom` wasm backend). Current set: `clap` (derive), `macroquad`, `rand`,
-`rand_chacha`, `serde` (derive), `toml`; dev-dep `wasm-bindgen` (wasm example only).
+`rand_chacha`, `rayon`, `serde` (derive), `toml`; dev-dep `wasm-bindgen` (wasm example
+only).
 
 ## Gotchas
 
