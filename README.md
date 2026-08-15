@@ -155,7 +155,6 @@ the resolved config, keeping the cross-machine determinism guarantee intact.
 | `release_speed` | float | `0.0` | Energy released per firing as an **impulse** `I` (momentum, not speed): recoil for multi-product rules, blast for 1-product rules (below). With mass 1 it equals the old velocity kick. |
 | `blast_radius` | float | `0.0` | Blast reach for 1-product rules; ignored for multi-product rules. |
 | `radius` | float | `min_radius` | Reaction distance: ingredients must each be within this of each other to react. |
-| `max_firings` | int | `1` | Max times the rule fires per tick (see below). |
 
 Each entry has `particle` (a color) and `quantity` (how many). A reaction fires when that
 many of each ingredient are all **mutually within `radius`** of each other; they disappear
@@ -189,24 +188,27 @@ Both kicks are equal-and-opposite, so momentum is conserved under unequal masses
 `friction` is the entropy sink that keeps the injected energy from boiling the system (it
 defaults to `0`, so a released-energy system runs hot until it finds its own balance).
 
-**`max_firings`** — by default a rule fires at most once per tick, which decouples the
-reaction *rate* from reactant *abundance*. Setting `max_firings = N` lets it fire up to N
-times per tick, re-matching each time (a firing's products are available to the next firing
-of the same rule and to later rules), so a rule's rate tracks how much of its ingredients
-is present — the negative feedback that lets populations self-balance. A value of `1` (the
-default) is exactly today's single-firing behavior.
+**Reaction semantics** — the transform step is **particle-centric and exhaustive**:
+at the start of the tick it snapshots the particle set, then every non-source particle is a
+reaction **center**, visited once in id order; the rules that mention the center's color are
+tried in config order and the **first** one whose ingredients the center can seed a full
+clique for fires and consumes it (a particle is consumed by at most one firing, so at most
+one firing per center — no per-rule cap). Products spawned this tick are **inert** until the
+next tick: they are neither centers nor selectable as ingredients, so a reaction chain
+`A → B → C` advances **one hop per tick**. Because every matching center fires, a rule's
+rate *tracks* its reactants' abundance: for a `1 A → 1 B` rule, one tick converts **all**
+the A's that can seed it.
 
 **Death** — an **empty `products` list** is a death rule: it consumes its ingredients and
 spawns nothing. That is the *mass sink* that balances `[[sources]]` (and the count growth
-from 1 → 2 splits): `products = []` removes particles at a rate set by `max_firings`
-(`max_firings = 1` removes exactly one per tick). The consumed particles' momentum is
-discarded, and `release_speed` / `blast_radius` are ignored on a death rule.
+from 1 → 2 splits): every matching particle is removed in the tick. The consumed particles'
+momentum is discarded, and `release_speed` / `blast_radius` are ignored on a death rule.
 
 > **Foot-gun:** a rule whose `products` include one of its ingredient colors (e.g.
-> `1 A → 2 A`) feeds itself: each firing spawns more of its own ingredients, so a large
-> `max_firings` inflates the particle count by up to `max_firings` per tick. It is bounded
-> and deterministic, but keep `max_firings` modest (each firing is a full match, O(k·n)
-> worst case).
+> `1 A → 2 A`) feeds itself **across ticks**: each tick every A center fires once, so the
+> count doubles per tick (`1 → 2 → 4 → …`). It is bounded per tick and deterministic, but
+> keep such self-feeding rules in mind — the growth is exponential over ticks (each firing
+> is a full match, O(k·n) worst case).
 
 ### Full example
 
@@ -335,14 +337,16 @@ Each tick runs in a fixed order:
 3. **Integrate** — particles move.
 4. **Wrap** — toroidal wrapping.
 5. **Collide** — touching particles stop and separate so they no longer overlap.
-6. **Transform** — reactions fire: each rule re-matches up to `max_firings` times per tick
-   (a firing's products feed the next firing and later rules); the ingredients are consumed
-   and the products spawn at their midpoint, inheriting the reactants' mass-weighted
-   momentum (`v_share = P / M_out`, the center-of-mass velocity — momentum is conserved
-   exactly); with `release_speed > 0`, multi-product rules recoil and single-product rules
-   blast their neighbors with mass-weighted impulses (`±I·û/m`); a rule with empty
-   `products` consumes its ingredients and spawns nothing (death — the one place momentum
-   is discarded). See the transformations schema above.
+6. **Transform** — reactions fire: every non-source particle is a reaction center, visited
+   once in id order, and the first matching rule consumes it (exhaustive, one firing per
+   center — at most one per tick per particle); products spawn at the reactants' midpoint
+   and are inert until the next tick, so chains advance one hop per tick; the products
+   inherit the reactants' mass-weighted momentum (`v_share = P / M_out`, the
+   center-of-mass velocity — momentum is conserved exactly); with `release_speed > 0`,
+   multi-product rules recoil and single-product rules blast their neighbors with
+   mass-weighted impulses (`±I·û/m`); a rule with empty `products` consumes its ingredients
+   and spawns nothing (death — the one place momentum is discarded). See the transformations
+   schema above.
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
 multiply that cadence without changing the physics. If the machine can't keep up, the

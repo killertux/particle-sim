@@ -1,428 +1,264 @@
-x_size = 1310
-y_size = 615
-dt = 0.13361871
-particle_radius = 3.530058
-min_radius = 14.879515
-max_radius = 78.49534
-repel = 1.3389201
+x_size = 1663
+y_size = 1443
+dt = 0.070448816
+particle_radius = 2.4553075
+min_radius = 15.701712
+max_radius = 71.12764
+repel = 1.1466702
 friction = 0.0
-initial_speed = 5.6018867
-force_scale = 0.9835572
+initial_speed = 1.4402837
+force_scale = 1.9227656
 workers = 8
 
 [[particles]]
-color = "#ce0d32"
-count = 2494
-mass = 3.5504732
+color = "#0ed43c"
+count = 2449
+mass = 3.9171233
 
 [[particles]]
-color = "#699fb3"
-count = 2068
-mass = 2.2914896
+color = "#8533c5"
+count = 2507
+mass = 2.406774
 
 [[particles]]
-color = "#eb7903"
-count = 1234
-mass = 2.1082885
+color = "#2383d5"
+count = 859
+mass = 1.681679
 
 [[particles]]
-color = "#237f1d"
-count = 1931
-mass = 1.7880037
+color = "#d98dce"
+count = 2783
+mass = 1.890582
 
 [[particles]]
-color = "#7da589"
-count = 2328
-mass = 0.8902646
+color = "#03ec52"
+count = 2089
+mass = 3.6692212
 
 [[particles]]
-color = "#4bd354"
-count = 1426
-mass = 1.0609413
+color = "#c0748a"
+count = 2119
+mass = 1.0918579
 
 [[particles]]
-color = "#0c6ff6"
-count = 2042
-mass = 1.6851182
-
-[[particles]]
-color = "#81ccf7"
-count = 2605
-mass = 2.4561307
-
-[[particles]]
-color = "#3836ec"
-count = 2177
-mass = 3.37019
-
-[[particles]]
-color = "#147398"
-count = 2585
-mass = 5.4728136
+color = "#102ac8"
+count = 2352
+mass = 0.78570735
 
 [[sources]]
-particle = "#3836ec"
-x = 493.7591
-y = 457.9734
-rate = 2.20503
-vx = -0.8458414
-vy = -0.01685524
+particle = "#0ed43c"
+x = 1040.7239
+y = 1212.0333
+rate = 1.2121708
+vx = 0.3847766
+vy = 3.0748377
 
 [[particles-attraction]]
-particle_a = "#ce0d32"
-particle_b = "#ce0d32"
-attraction = -0.69850016
+particle_a = "#0ed43c"
+particle_b = "#0ed43c"
+attraction = -0.58055663
 
 [[particles-attraction]]
-particle_a = "#ce0d32"
-particle_b = "#699fb3"
-attraction = -0.14862823
+particle_a = "#0ed43c"
+particle_b = "#8533c5"
+attraction = -0.7575321
 
 [[particles-attraction]]
-particle_a = "#ce0d32"
-particle_b = "#0c6ff6"
-attraction = 0.73444295
+particle_a = "#0ed43c"
+particle_b = "#102ac8"
+attraction = -0.111970425
 
 [[particles-attraction]]
-particle_a = "#699fb3"
-particle_b = "#eb7903"
-attraction = 0.10996866
+particle_a = "#8533c5"
+particle_b = "#8533c5"
+attraction = 0.6592026
 
 [[particles-attraction]]
-particle_a = "#699fb3"
-particle_b = "#237f1d"
-attraction = -0.099018574
+particle_a = "#8533c5"
+particle_b = "#2383d5"
+attraction = -0.07167745
 
 [[particles-attraction]]
-particle_a = "#699fb3"
-particle_b = "#7da589"
-attraction = -0.8371966
+particle_a = "#8533c5"
+particle_b = "#d98dce"
+attraction = -0.86969614
 
 [[particles-attraction]]
-particle_a = "#699fb3"
-particle_b = "#0c6ff6"
-attraction = 0.86625195
+particle_a = "#8533c5"
+particle_b = "#03ec52"
+attraction = 0.7202556
 
 [[particles-attraction]]
-particle_a = "#eb7903"
-particle_b = "#eb7903"
-attraction = -0.5213561
+particle_a = "#8533c5"
+particle_b = "#102ac8"
+attraction = -0.09141874
 
 [[particles-attraction]]
-particle_a = "#eb7903"
-particle_b = "#237f1d"
-attraction = -0.8857465
+particle_a = "#2383d5"
+particle_b = "#2383d5"
+attraction = 0.19512153
 
 [[particles-attraction]]
-particle_a = "#eb7903"
-particle_b = "#147398"
-attraction = 0.09568572
+particle_a = "#2383d5"
+particle_b = "#d98dce"
+attraction = -0.5285289
 
 [[particles-attraction]]
-particle_a = "#237f1d"
-particle_b = "#237f1d"
-attraction = 0.39456987
+particle_a = "#2383d5"
+particle_b = "#03ec52"
+attraction = -0.24665403
 
 [[particles-attraction]]
-particle_a = "#237f1d"
-particle_b = "#3836ec"
-attraction = 0.47892785
+particle_a = "#2383d5"
+particle_b = "#c0748a"
+attraction = -0.5329089
 
 [[particles-attraction]]
-particle_a = "#237f1d"
-particle_b = "#147398"
-attraction = -0.51632977
+particle_a = "#d98dce"
+particle_b = "#03ec52"
+attraction = -0.6354246
 
 [[particles-attraction]]
-particle_a = "#7da589"
-particle_b = "#7da589"
-attraction = 0.18393993
+particle_a = "#03ec52"
+particle_b = "#c0748a"
+attraction = 0.2752657
 
 [[particles-attraction]]
-particle_a = "#7da589"
-particle_b = "#0c6ff6"
-attraction = -0.9394133
-
-[[particles-attraction]]
-particle_a = "#7da589"
-particle_b = "#81ccf7"
-attraction = -0.99770904
-
-[[particles-attraction]]
-particle_a = "#7da589"
-particle_b = "#147398"
-attraction = 0.88991857
-
-[[particles-attraction]]
-particle_a = "#4bd354"
-particle_b = "#81ccf7"
-attraction = -0.23387265
-
-[[particles-attraction]]
-particle_a = "#81ccf7"
-particle_b = "#3836ec"
-attraction = -0.983716
-
-[[particles-attraction]]
-particle_a = "#3836ec"
-particle_b = "#3836ec"
-attraction = 0.784683
-
-[[particles-attraction]]
-particle_a = "#3836ec"
-particle_b = "#147398"
-attraction = -0.87244415
-
-[[particles-attraction]]
-particle_a = "#147398"
-particle_b = "#147398"
-attraction = 0.7640457
+particle_a = "#102ac8"
+particle_b = "#102ac8"
+attraction = 0.9606645
 
 [[particles-transformations]]
-release_speed = 6.9211845
-blast_radius = 45.57356
-max_firings = 5
+release_speed = 0.0
+blast_radius = 0.0
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 2
 
 [[particles-transformations.products]]
-particle = "#147398"
+particle = "#03ec52"
 quantity = 1
 
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 7
 
 [[particles-transformations.ingredients]]
-particle = "#147398"
+particle = "#03ec52"
 quantity = 1
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 1
 
 [[particles-transformations.products]]
-particle = "#ce0d32"
+particle = "#8533c5"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 1.8585014
+blast_radius = 28.329605
+
+[[particles-transformations.ingredients]]
+particle = "#8533c5"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#0ed43c"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#d98dce"
 quantity = 1
 
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 9
 
 [[particles-transformations.ingredients]]
-particle = "#ce0d32"
+particle = "#d98dce"
 quantity = 1
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 1
 
 [[particles-transformations.products]]
-particle = "#81ccf7"
-quantity = 1
-
-[[particles-transformations]]
-release_speed = 0.106277466
-blast_radius = 92.736855
-max_firings = 1
-
-[[particles-transformations.ingredients]]
-particle = "#81ccf7"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 1
-
-[[particles-transformations.products]]
-particle = "#699fb3"
-quantity = 1
-
-[[particles-transformations]]
-release_speed = 7.2599106
-blast_radius = 60.869442
-max_firings = 8
-
-[[particles-transformations.ingredients]]
-particle = "#699fb3"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 1
-
-[[particles-transformations.products]]
-particle = "#eb7903"
+particle = "#2383d5"
 quantity = 1
 
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 10
 
 [[particles-transformations.ingredients]]
-particle = "#eb7903"
+particle = "#2383d5"
 quantity = 1
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 1
 
 [[particles-transformations.products]]
-particle = "#237f1d"
+particle = "#c0748a"
 quantity = 1
 
 [[particles-transformations]]
-release_speed = 0.0
-blast_radius = 0.0
-max_firings = 2
+release_speed = 6.52948
+blast_radius = 56.91733
 
 [[particles-transformations.ingredients]]
-particle = "#237f1d"
+particle = "#c0748a"
 quantity = 1
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 1
 
 [[particles-transformations.products]]
-particle = "#0c6ff6"
-quantity = 1
-
-[[particles-transformations]]
-release_speed = 0.0
-blast_radius = 0.0
-max_firings = 6
-
-[[particles-transformations.ingredients]]
-particle = "#0c6ff6"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 1
-
-[[particles-transformations.products]]
-particle = "#4bd354"
-quantity = 1
-
-[[particles-transformations]]
-release_speed = 0.0
-blast_radius = 0.0
-max_firings = 2
-
-[[particles-transformations.ingredients]]
-particle = "#4bd354"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 1
-
-[[particles-transformations.products]]
-particle = "#7da589"
+particle = "#102ac8"
 quantity = 1
 
 [[particles-transformations]]
 products = []
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 7
 
 [[particles-transformations.ingredients]]
-particle = "#7da589"
+particle = "#102ac8"
 quantity = 1
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
+particle = "#0ed43c"
 quantity = 1
 
 [[particles-transformations]]
-release_speed = 7.2953167
-blast_radius = 76.37777
-radius = 97.01329
-max_firings = 6
-
-[[particles-transformations.ingredients]]
-particle = "#81ccf7"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#0c6ff6"
-quantity = 1
-
-[[particles-transformations.products]]
-particle = "#81ccf7"
-quantity = 1
-
-[[particles-transformations]]
-products = []
 release_speed = 0.0
 blast_radius = 0.0
-radius = 90.3705
-max_firings = 7
+radius = 40.541145
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 1
-
-[[particles-transformations.ingredients]]
-particle = "#699fb3"
-quantity = 1
-
-[[particles-transformations]]
-products = []
-release_speed = 0.0
-blast_radius = 0.0
-radius = 48.54705
-max_firings = 1
-
-[[particles-transformations.ingredients]]
-particle = "#699fb3"
-quantity = 2
-
-[[particles-transformations]]
-release_speed = 2.1616135
-blast_radius = 113.89312
-radius = 44.24665
-max_firings = 9
-
-[[particles-transformations.ingredients]]
-particle = "#81ccf7"
+particle = "#0ed43c"
 quantity = 2
 
 [[particles-transformations.products]]
-particle = "#699fb3"
-quantity = 1
-
-[[particles-transformations]]
-release_speed = 6.8462963
-blast_radius = 0.0
-radius = 100.052635
-max_firings = 10
-
-[[particles-transformations.ingredients]]
-particle = "#147398"
-quantity = 4
-
-[[particles-transformations.products]]
-particle = "#81ccf7"
+particle = "#d98dce"
 quantity = 2
 
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-radius = 106.34969
-max_firings = 4
+radius = 21.333405
 
 [[particles-transformations.ingredients]]
-particle = "#3836ec"
-quantity = 4
+particle = "#0ed43c"
+quantity = 3
 
 [[particles-transformations.products]]
-particle = "#eb7903"
+particle = "#2383d5"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#c0748a"
 quantity = 1

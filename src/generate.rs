@@ -391,7 +391,7 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
         // Every color is a source; reachability is trivially true. One death
         // rule per source for G2, each with two ingredients.
         for &si in &sources {
-            rules.push(catalyst_death(si, root, &colors, rng));
+            rules.push(catalyst_death(si, root, &colors));
         }
     } else {
         let n0 = nonsources[0];
@@ -409,7 +409,7 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
             ));
         }
         // {n_{M-1}, s_0} -> ∅ (death: the terminal sink)
-        rules.push(catalyst_death(nonsources[m - 1], root, &colors, rng));
+        rules.push(catalyst_death(nonsources[m - 1], root, &colors));
         // {s_j, s_0} -> {n_0} for each non-root source
         for &sj in &sources[1..] {
             rules.push(backbone_rule2(sj, root, n0, &colors, max_radius, rng));
@@ -481,7 +481,6 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
             release_speed,
             blast_radius,
             radius: Some(rng.random_range(min_radius..=2.0 * max_radius)),
-            max_firings: rng.random_range(1..=10u32),
         });
     }
 
@@ -536,11 +535,11 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
 }
 
 /// A backbone rule `{a x1 + b x1} -> {to x1}`: two ingredient particles (the
-/// root source is the usual catalyst), one product, random `max_firings`,
-/// optionally with a blast (single-product rules can blast; recoil needs >= 2
-/// products, so it is left to the extras). When `a == b` (the root rule
-/// `{s_0, s_0}`), the canonical-form pass merges the two entries into one
-/// `quantity = 2` entry in the emitted text.
+/// root source is the usual catalyst), one product, optionally with a blast
+/// (single-product rules can blast; recoil needs >= 2 products, so it is left
+/// to the extras). When `a == b` (the root rule `{s_0, s_0}`), the
+/// canonical-form pass merges the two entries into one `quantity = 2` entry in
+/// the emitted text.
 fn backbone_rule2(
     a: usize,
     b: usize,
@@ -568,18 +567,12 @@ fn backbone_rule2(
         release_speed,
         blast_radius,
         radius: None,
-        max_firings: rng.random_range(1..=10u32),
     }
 }
 
 /// A death rule `{from x1 + cat x1} -> ∅`: two ingredient particles, no
 /// products (the mass sink). `cat` is the root source for backbone rules.
-fn catalyst_death(
-    from: usize,
-    cat: usize,
-    colors: &[Color],
-    rng: &mut ChaCha8Rng,
-) -> RawTransformation {
+fn catalyst_death(from: usize, cat: usize, colors: &[Color]) -> RawTransformation {
     RawTransformation {
         ingredients: vec![
             RawIngredient {
@@ -595,7 +588,6 @@ fn catalyst_death(
         release_speed: 0.0,
         blast_radius: 0.0,
         radius: None,
-        max_firings: rng.random_range(1..=10u32),
     }
 }
 

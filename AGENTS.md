@@ -75,10 +75,11 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
      changes every later trajectory for configs with `initial_speed > 0` → regenerate the
      golden. `initial_speed = 0` configs skip the velocity draws entirely and are
      byte-identical to the pre-feature code. The transform recoil (`release_speed > 0`
-     multi-product rules) draws `random_direction` once per **firing**, in firing order
-     (firings run rule order → firing index `0..max_firings`), **after** `emit`'s draws in
-     the tick order — configs with `release_speed == 0` on every rule draw no transform
-     `Rng` (their Rng sequence is unchanged; only the `v_share` product velocity differs).
+     multi-product rules) draws `random_direction` once per **firing**, in the
+     particle-centric firing order (centers in id order × rules in config order),
+     **after** `emit`'s draws in the tick order — configs with `release_speed == 0` on
+     every rule draw no transform `Rng` (their Rng sequence is unchanged; only their
+     particle state differs under the exhaustive pass).
    - The force step applies **equal-and-opposite** forces and processes each unordered pair
      `(i, j)`, `j > i`, exactly once. Floating-point addition is order-sensitive, so the
      **pair iteration order must stay fixed** (see the spatial-hash tests).
@@ -157,7 +158,9 @@ only).
   source `x`/`y`/`vx`/`vy` finite (any velocity value is legal); transformation
   `ingredients` non-empty with `quantity >= 1` per entry; `products` may be **empty**
   ("death") but each existing entry has `quantity >= 1`; `release_speed` / `blast_radius`
-  finite `>= 0` (defaults `0.0`); `max_firings >= 1` (default `1`, `0` rejected). Add new
+  finite `>= 0` (defaults `0.0`); `radius` finite `>= 0` (default `min_radius`); there is
+  **no per-rule firing cap** and the removed `max_firings` key is rejected by
+  `deny_unknown_fields`. Add new
   validation there plus a test, not in `main.rs`.
 - **Headless CLI invariant:** `--headless` requires `--ticks`. `--ticks` is ignored in
   interactive mode (it only means "how many ticks to simulate" for headless).
@@ -214,12 +217,12 @@ only).
   the rejection loop's variable sample count) is part of the trajectory → changing any of it
   means regenerating the golden.
 - **The transform schema is `ingredients`/`products`** (+ optional `release_speed`,
-  `blast_radius`, `radius`, `max_firings`), not the old `result`/`particles` — the old keys
-  no longer parse (`deny_unknown_fields`). Each entry is `{ particle, quantity }` with
-  `quantity >= 1`; `ingredients` must be non-empty, `products` may be **empty** (death).
-  `Transformation` resolved fields: `ingredients`, `products` (`Vec<Ingredient>`),
-  `release_speed`, `blast_radius` (both `>= 0`, default `0.0`), `radius` (`>= 0`, default
-  `min_radius`), and `max_firings` (`u32 >= 1`, default `1`, `0` rejected).
+  `blast_radius`, `radius`), not the old `result`/`particles` — the old keys, and the
+  removed `max_firings`, no longer parse (`deny_unknown_fields`). Each entry is
+  `{ particle, quantity }` with `quantity >= 1`; `ingredients` must be non-empty,
+  `products` may be **empty** (death). `Transformation` resolved fields: `ingredients`,
+  `products` (`Vec<Ingredient>`), `release_speed`, `blast_radius` (both `>= 0`, default
+  `0.0`), `radius` (`>= 0`, default `min_radius`).
 - **The reaction distance is `radius`, not the collision touch distance.** Ingredients must
   be mutually within `rule.radius` to react; `radius` defaults to the config `min_radius`
   (the rest distance), so life-like configs (universal repulsion keeps particles ~
@@ -244,24 +247,32 @@ only).
   sink. Changing the recoil
   draw order changes later trajectories for configs with `release_speed > 0` → regenerate
   the golden (see §Non-negotiables 1).
-- **A rule fires up to `max_firings` times per tick** (default `1` == the old
-  single-firing body, byte-identical), re-running the greedy match each time and stopping
-  at the first miss; a firing's products are visible to the **next firing of the same
-  rule** (within-rule feed-forward) and to later rules. Each recoil firing is an `Rng`
-  draw, in firing order — part of the determinism tuple. `products = []` is **death**:
-  consume the ingredients and spawn nothing, no `Rng`, `release_speed`/`blast_radius`
-  ignored — the mass sink that balances sources. Configs that set `max_firings > 1` or use
-  death change output (they are new configs); the default leaves the golden untouched.
+- **The transform step is particle-centric with a per-tick snapshot** (plan.md): at entry it
+  records `n₀ = particles.len()`; only particles `[0..n₀)` are centers or selectable
+  ingredients. Every non-source center is visited once in id order, the rules mentioning
+  its color are tried in config order, and the **first** match fires (consuming the center)
+  — **at most `n₀` firings per tick, structurally, with no per-rule or global cap**.
+  Products spawned during the pass (indices `>= n₀`) are **inert this tick** — neither
+  centers nor partners — so chains advance one hop per tick. Removal is deferred: consumed
+  centers are marked in a reused `dead[]` and dropped by one O(n) mark-and-compact at the
+  end, which shifts `source_indices` by the dead-before count (sources are never dead, so
+  it is exact). Each recoil firing is an `Rng`
+  draw, in center-id × rule-order firing order — part of the determinism tuple. `products =
+  []` is **death**: consume the ingredients and spawn nothing, no `Rng`,
+  `release_speed`/`blast_radius` ignored — the mass sink that balances sources. The
+  exhaustive pass changed every transform-using trajectory once (golden re-captured).
   Self-feeding rules (product color ⊆ ingredient colors, e.g. `1 A → 2 A`) grow the count
-  by up to `max_firings` per tick — bounded and deterministic, but a foot-gun: keep
-  `max_firings` modest (each firing is a full greedy match, O(k·n) worst case).
+  **across ticks** — every A center fires each tick, so the count doubles per tick
+  (`1 → 2 → 4 → …`): bounded per tick and deterministic, but a foot-gun (each firing is a
+  full greedy match, O(k·n) worst case).
 - **Sources are mobile, immortal particles.** Each `[[sources]]` entry becomes one
   `is_source` particle (id after the initial placement, `source_indices` tracks its live
   index) placed at `(x, y)` with config velocity `vx`/`vy` — **no Rng draw** (velocity is
   config, not sampled), so the placement/emission/recoil draw order is unchanged. It
   participates in forces/integrate/wrap/collide like any particle and emits at `rate` from
   its current position; `transform` never selects `is_source` particles (no rule can
-  consume/delete a source), and removals shift `source_indices` (`> s` decremented) — keep
+  consume/delete a source), and `compact_dead` shifts `source_indices` by the dead-before
+  count (sources are never dead, so the prefix is exact) — keep
   that fixup in sync if you touch `transform`. Configs with sources changed output once
   (golden re-captured); source-free configs are bit-identical. `vx`/`vy` are the velocity
   vector — never add a `speed`+`direction` form that computes `cos`/`sin` at resolve time

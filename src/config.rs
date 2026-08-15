@@ -192,11 +192,6 @@ pub(crate) struct RawTransformation {
     /// react by default instead of requiring hard-core overlap.
     #[serde(default)]
     pub(crate) radius: Option<f32>,
-    /// Max times this rule fires per tick (re-running the greedy match each
-    /// time, with within-rule feed-forward). Default `1` == today's
-    /// single-firing behavior. `0` is rejected.
-    #[serde(default = "default_max_firings")]
-    pub(crate) max_firings: u32,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -235,9 +230,6 @@ fn default_force_scale() -> f32 {
 }
 fn default_workers() -> u32 {
     8
-}
-fn default_max_firings() -> u32 {
-    1
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +309,11 @@ pub struct Source {
 /// multi-product rules. `radius` is the reaction distance (defaults to the
 /// config `min_radius`; a finite `>= 0` value when specified explicitly).
 ///
-/// `max_firings` caps how many times the rule fires per tick (default `1`).
+/// The transform step is **particle-centric with a per-tick snapshot**: each
+/// non-source particle is a reaction **center** visited once per tick in id
+/// order; the first rule (in config order) whose ingredients the center can
+/// seed a full clique for fires and consumes it, and products spawned this
+/// tick are inert until the next tick. There is no per-rule firing cap.
 /// `products` may be **empty** ("death"): the rule consumes its ingredients
 /// and spawns nothing — the mass sink that balances sources.
 #[derive(Debug, Clone)]
@@ -327,8 +323,6 @@ pub struct Transformation {
     pub release_speed: f32,
     pub blast_radius: f32,
     pub radius: f32,
-    /// Max firings per tick (`>= 1`, default `1` = single-firing behavior).
-    pub max_firings: u32,
 }
 
 /// One consumed ingredient or produced particle of a transformation:
@@ -588,19 +582,12 @@ impl Config {
                 // rather than requiring hard-core overlap.
                 None => min_radius,
             };
-            if t.max_firings < 1 {
-                return Err(invalid(format!(
-                    "transformations[{i}]: `max_firings` must be >= 1 (a rule fires at least once when its ingredients match), got {}",
-                    t.max_firings
-                )));
-            }
             transformations.push(Transformation {
                 ingredients,
                 products,
                 release_speed,
                 blast_radius,
                 radius,
-                max_firings: t.max_firings,
             });
         }
 
@@ -733,9 +720,6 @@ impl fmt::Display for Config {
                 }
                 if t.radius != self.min_radius {
                     write!(f, " [radius {}]", t.radius)?;
-                }
-                if t.max_firings > 1 {
-                    write!(f, " [max_firings {}]", t.max_firings)?;
                 }
                 writeln!(f)?;
             }
@@ -1598,8 +1582,10 @@ radius = 8.0
     }
 
     #[test]
-    fn max_firings_defaults_to_one() {
-        // `max_firings` omitted -> 1 (today's single-firing behavior).
+    fn max_firings_key_is_rejected() {
+        // The particle-centric transform removed `max_firings` entirely
+        // (breaking TOML change, like the old `result`/`particles` keys):
+        // `deny_unknown_fields` now rejects a config that still sets it.
         let toml = r##"
 x_size = 10
 y_size = 10
@@ -1610,43 +1596,10 @@ color = "#ff0000"
 [[particles-transformations]]
 ingredients = [{ particle = "#ff0000", quantity = 1 }]
 products = [{ particle = "#ff0000", quantity = 1 }]
-"##;
-        let cfg = Config::from_toml(toml).unwrap();
-        assert_eq!(cfg.transformations[0].max_firings, 1);
-    }
-
-    #[test]
-    fn max_firings_explicit_value_parses_and_zero_is_rejected() {
-        let toml = r##"
-x_size = 10
-y_size = 10
-
-[[particles]]
-color = "#ff0000"
-
-[[particles-transformations]]
-ingredients = [{ particle = "#ff0000", quantity = 1 }]
-products = [{ particle = "#ff0000", quantity = 1 }]
-max_firings = 3
-"##;
-        let cfg = Config::from_toml(toml).unwrap();
-        assert_eq!(cfg.transformations[0].max_firings, 3);
-
-        // `0` is rejected (a rule must be able to fire at least once).
-        let toml = r##"
-x_size = 10
-y_size = 10
-
-[[particles]]
-color = "#ff0000"
-
-[[particles-transformations]]
-ingredients = [{ particle = "#ff0000", quantity = 1 }]
-products = [{ particle = "#ff0000", quantity = 1 }]
-max_firings = 0
+max_firings = 2
 "##;
         let err = Config::from_toml(toml).unwrap_err();
-        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(matches!(err, ConfigError::Parse(_)));
         assert!(
             err.to_string().contains("max_firings"),
             "error should name the key: {err}"
@@ -1654,7 +1607,7 @@ max_firings = 0
     }
 
     #[test]
-    fn display_shows_max_firings_and_death() {
+    fn display_shows_death_rule() {
         let toml = r##"
 x_size = 10
 y_size = 10
@@ -1665,7 +1618,6 @@ color = "#ff0000"
 [[particles-transformations]]
 ingredients = [{ particle = "#ff0000", quantity = 1 }]
 products = [{ particle = "#ff0000", quantity = 1 }]
-max_firings = 10
 
 [[particles-transformations]]
 ingredients = [{ particle = "#ff0000", quantity = 1 }]
@@ -1673,19 +1625,10 @@ products = []
 "##;
         let cfg = Config::from_toml(toml).unwrap();
         let s = cfg.to_string();
-        assert!(
-            s.contains("#ff0000 x1 -> #ff0000 x1 [max_firings 10]"),
-            "{s}"
-        );
+        assert!(s.contains("#ff0000 x1 -> #ff0000 x1"), "{s}");
         assert!(s.contains("#ff0000 x1 -> ∅"), "{s}");
-        // A default-max_firings rule shows no suffix.
-        let s1 = Config::from_toml(
-            "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n\n\
-             [[particles-transformations]]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nproducts = [{ particle = \"#ff0000\", quantity = 1 }]\n",
-        )
-        .unwrap()
-        .to_string();
-        assert!(!s1.contains("max_firings"), "{s1}");
+        // No `max_firings` suffix exists anymore.
+        assert!(!s.contains("max_firings"), "{s}");
     }
 
     #[test]
@@ -1838,7 +1781,6 @@ quantity = 1
                 release_speed: f32::NAN,
                 blast_radius: 0.0,
                 radius: None,
-                max_firings: 1,
             }],
         };
         let err = Config::resolve(base.clone()).unwrap_err();
@@ -1933,7 +1875,6 @@ quantity = 1
                 release_speed: 3.0,
                 blast_radius: 40.0,
                 radius: Some(12.0),
-                max_firings: 4,
             }],
         };
 
@@ -1957,7 +1898,6 @@ quantity = 1
         assert_eq!(t.release_speed, 3.0);
         assert_eq!(t.blast_radius, 40.0);
         assert_eq!(t.radius, 12.0);
-        assert_eq!(t.max_firings, 4);
     }
 
     #[test]
@@ -1993,7 +1933,6 @@ quantity = 1
                 release_speed: 0.0,
                 blast_radius: 0.0,
                 radius: None,
-                max_firings: 1,
             }],
         };
         let text = toml::to_string(&raw).expect("serialize");

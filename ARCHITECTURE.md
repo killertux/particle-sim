@@ -82,7 +82,6 @@ pub struct Transformation {
     pub release_speed: f32,             // recoil (multi-product) / blast (1-product) energy
     pub blast_radius: f32,              // blast reach for 1-product rules (ignored otherwise)
     pub radius: f32,                    // reaction distance (default min_radius, the rest distance)
-    pub max_firings: u32,               // max firings per tick, >= 1 (default 1)
 }
 pub struct Ingredient { pub color_index: usize, pub quantity: u32 } // same shape for both lists
 pub enum ConfigError { Io(std::io::Error), Parse(toml::de::Error), Invalid(String) }
@@ -155,8 +154,9 @@ the resolved `Config`:
   transformation `ingredients` non-empty with `quantity >= 1` per entry; `products` may be
   **empty** (death) but each existing entry has `quantity >= 1`;
   `release_speed`/`blast_radius` finite `>= 0` (defaults `0.0`), `radius` finite `>= 0`
-  (default `min_radius`), `max_firings >= 1` (default `1`). The old `result`/
-  `particles` transform keys no longer parse (`deny_unknown_fields`).
+  (default `min_radius`). There is no per-rule firing cap. The old `result`/`particles`
+  transform keys — and the removed `max_firings` — no longer parse
+  (`deny_unknown_fields`).
 
 `Config` implements `Display` for a human-readable summary; `Config::from_toml`/`load` are
 the only public entry points.
@@ -257,20 +257,28 @@ entropy sink is off so momentum survives); `friction == 1` stops everything ever
   overlap.
 - **Collision** is "stop and separate", not elastic bounce — chosen so clusters settle into
   stable solids instead of bouncing forever.
-- **Transformation** is greedy and deterministic: for each rule in config order, build a set
-  by taking, per ingredient in order, the first unselected particle of that color that is
-  within `rule.radius` of every particle already selected (`radius` defaults to `min_radius`,
-  the rest distance — *not* the touch distance). If any ingredient can't be filled, the rule
-  stops firing this tick. Otherwise the selected particles are removed and the rule's
-  `products` spawn at their **toroidal centroid** (average computed via `wrap_delta`
-  relative to the first particle, so it's correct across the seam). A rule's output is
-  visible to later rules in the same tick (feed-forward).
-- **A rule fires up to `max_firings` times per tick** (default `1`): the greedy match above
-  is the loop body, re-run in firing order `0..max_firings` and stopping at the first miss,
-  so a rule's rate tracks reactant abundance (rate ∝ concentration — the negative feedback
-  that self-balances populations). A firing's products are visible to the **next firing of
-  the same rule** (within-rule feed-forward) in addition to later rules. The default `1` is
-  byte-identical to the single-firing behavior (no golden change).
+- **Transformation** is greedy, deterministic, and **particle-centric with a per-tick
+  snapshot** (plan.md "Particle-centric snapshot transform"): `transform()` records
+  `n₀ = particles.len()` at entry, and only particles `[0..n₀)` are eligible to be reaction
+  **centers** or to be selected as ingredients. Every non-source center is visited exactly
+  once in id order; for its color, the rules that mention it are tried in config order, and
+  the **first** rule whose ingredients the center can seed a full clique for fires and
+  consumes it. The clique is built with the old greedy, anchored at the center:
+  `selected = [center, partners in rule order]`, where each partner is the first
+  unselected, non-dead, non-source particle of that color within `rule.radius` of every
+  particle already selected (`radius` defaults to `min_radius`, the rest distance — *not*
+  the touch distance). A particle is consumed by at most one firing, so **at most `n₀`
+  firings per tick** is structural — there is no per-rule or global cap. Products spawned
+  during the pass (indices `>= n₀`) are **inert this tick** — neither centers nor partners —
+  so a rule's output is *not* visible to any rule in the same tick (chains advance one hop
+  per tick). Removal is deferred: consumed centers are marked dead and dropped by one O(n)
+  mark-and-compact at the end, which also shifts `source_indices` (sources are never dead,
+  so the prefix is exact); the survivors keep ascending index order and the products append
+  after them, preserving stable id order.
+- **Exhaustive, not rate-limited**: every center that can seed a rule fires it once per
+  tick, so a rule's rate tracks reactant abundance (rate ∝ concentration — the negative
+  feedback that self-balances populations). For a `1 A → 1 B` rule, one tick converts all
+  the A's that can seed it.
 - **Empty `products` is death**: the matched ingredients vanish and nothing is spawned —
   their momentum is discarded (the mass sink that balances `[[sources]]`). Death fires take
   no `Rng` and ignore `release_speed`/`blast_radius`.
@@ -335,15 +343,17 @@ enforced structurally:
 - **Seeded PRNG** (`ChaCha8Rng`), retained on the sim and drawn in a fixed order: initial
   placement (position + velocity in `Sim::new`), spawned-particle velocity (`emit`), and
   the transform recoil axis (`random_direction` in `transform`, one draw per **firing** of
-  a multi-product rule with `release_speed > 0`, in firing order `0..max_firings`).
+  a multi-product rule with `release_speed > 0`, in the particle-centric firing order:
+  centers in id order × rules in config order).
   Nothing else is random — wall-clock, scheduling, and OS entropy never touch state.
   Configs with `release_speed == 0` on every rule draw no transform `Rng`, so their Rng
-  sequence is unchanged (only the `v_share` product velocity differs). **Mass is config
-  data, never sampled** — the mass feature adds no draws anywhere, and its divisions
-  (`a = F/m`, `v_share = P/M_out`, `±I·û/m`) are IEEE-deterministic per-particle scalars,
-  so `m == 1.0` configs are bit-identical to the pre-mass code.
+  sequence is unchanged (only the particle state differs under the exhaustive pass). **Mass
+  is config data, never sampled** — the mass feature adds no draws anywhere, and its
+  divisions (`a = F/m`, `v_share = P/M_out`, `±I·û/m`) are IEEE-deterministic per-particle
+  scalars, so `m == 1.0` configs are bit-identical to the pre-mass code.
 - **Stable order** — particles are a `Vec` in id order; ids only increase; `transform`
-  removal is the sole reorder and is deterministic (descending index removal).
+  removal is the sole reorder and is deterministic (the O(n) mark-and-compact keeps
+  survivors in ascending index order with products appended after them).
 - **No hash-map iteration** affects state — `HashMap`/`HashSet` are only used as lookups
   keyed by color/index during config resolution.
 - **Fixed pair order** in the force step (see §6); equal-and-opposite accumulation keeps
@@ -373,21 +383,21 @@ every force moved by ≤ 1 ulp). **M9's Particle Life model (plan.md §1) is the
 one-time change**: a new force curve, universal repulsion, per-tick friction, and the
 `wrap_pos` clamp (rem_euclid's f32 result can round up to exactly `size`; it now maps
 `size` → `0.0`, the same torus point) all shift the canonical trajectory. **The exothermic
-transform (plan.md "Exothermic transformations") is the latest one-time change**: every
-firing now spawns products with `v_share = P/n_products` instead of at rest (mechanism 1
-touches every transform-using config), and `release_speed > 0` multi-product rules add a
-per-firing `Rng` draw (shifting later trajectories for such configs). All of these are
-physics-content changes, not format changes: `PTS1`/`VERSION` is untouched and old
-recordings still play. The `workers` reordering alone leaves configs without attraction
-bit-identical (zero forces reorder as zero); `workers = 1` reproduces the canonical serial
-decomposition of the *current* code — the golden constant was re-captured after the
-collision hash landed, again after the fused force magnitude landed, again after the
-Particle Life model + wrap_pos clamp landed, and again after the exothermic transform
-landed. **The reaction-rate plan ("Reaction-rate scaling") is *not* a one-time change**:
-`max_firings` defaults to `1` (the old single-firing body) and the golden config has no
-death rule, so every trajectory is byte-identical and the golden is untouched — only new
-configs that set `max_firings > 1` or use empty `products` behave differently. **The mass
-feature (plan.md "Mass (weight) + momentum") is *not* a physics change at `m == 1`** — every
+transform (plan.md "Exothermic transformations")** shifted every transform-using config
+(mechanism 1 gives products `v_share = P/M_out` instead of rest), and `release_speed > 0`
+multi-product rules add a per-firing `Rng` draw. **The particle-centric snapshot transform
+(plan.md) is the latest one-time change**: it removed `max_firings`, and reactions are now
+**exhaustive** — every matching center fires once per tick instead of "at most once per
+rule" — so every transform-using trajectory shifted (the golden config's `red → green` rule
+now fires for every red each tick; `release_speed = 0` keeps its Rng sequence unchanged).
+All of these are physics-content changes, not format changes: `PTS1`/`VERSION` is untouched
+and old recordings still play. The `workers` reordering alone leaves configs without
+attraction bit-identical (zero forces reorder as zero); `workers = 1` reproduces the
+canonical serial decomposition of the *current* code — the golden constant was re-captured
+after the collision hash landed, again after the fused force magnitude landed, again after
+the Particle Life model + wrap_pos clamp landed, again after the exothermic transform
+landed, and again after the particle-centric snapshot transform landed. **The mass feature
+(plan.md "Mass (weight) + momentum") is *not* a physics change at `m == 1`** — every
 formula reduces exactly to the pre-mass one — but its **`friction` default flip (`0.5` →
 `0.0`)** is: the golden config omits `friction`, so it resolves the new default and every
 trajectory shifts; the golden was re-captured from the post-mass tree (the change is
@@ -529,9 +539,9 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Collision | stop + separate (not elastic) | Clusters settle into solids; matches the "block each other" intent. |
 | Transformation | greedy mutual-within-`radius`, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
 | Reaction radius | per-rule `radius`, default `min_radius` | The old hard-core touch condition silently never fired for multi-ingredient rules under universal repulsion (particles rest ~ `min_radius` apart, never `2·radius`). Defaulting the reaction distance to the rest distance makes life-like configs react by default; set `radius` explicitly only to pin a fixed small distance. |
-| Transform schema | `ingredients`/`products` lists (each `{ particle, quantity }`; `ingredients` non-empty, `products` may be **empty** = death) + optional `release_speed`/`blast_radius` (>= 0, default 0), `radius` (>= 0, default `min_radius`), `max_firings` (>= 1, default 1); `result`/`particles` removed | Multi-product reactions (decay, split) need a product list; the energy knobs are per-rule; the mass sink needs an empty-product form. Breaking TOML change (old keys don't parse). |
+| Transform schema | `ingredients`/`products` lists (each `{ particle, quantity }`; `ingredients` non-empty, `products` may be **empty** = death) + optional `release_speed`/`blast_radius` (>= 0, default 0), `radius` (>= 0, default `min_radius`); `result`/`particles` and `max_firings` removed | Multi-product reactions (decay, split) need a product list; the energy knobs are per-rule; the mass sink needs an empty-product form. Breaking TOML change (old keys don't parse). |
 | Transform energy | exothermic + momentum-conserving: products spawn with `v_share = P/M_out` (mass-weighted momentum over total product mass — the reactants' center-of-mass velocity); `release_speed > 0` adds **equal-and-opposite momentum impulses** (recoil: `Δv = ±I·û/m` on the first two products, one `Rng` draw; blast: `Δv = ∓I·û/m` against the lowest-index in-range neighbor, no draw) | Restores life-like motion through the *open* parts of the sim (sources in, friction out) instead of copying Particle Life's non-reciprocal "walking" trick — forces stay Newtonian and momentum stays exactly conserved (now under unequal masses too: `m_a·Δv_a + m_b·Δv_b = 0`); a closed system with friction still relaxes to a crystal, but sources + exothermic transforms keep entropy flowing (plan.md "Mass (weight) + momentum"). `I·û/1 = I·û`, so mass-1 configs are unchanged. One-time deterministic output change (golden re-captured). |
-| Reaction rate | per-rule `max_firings` cap (default 1), re-running the greedy match per firing with within-rule feed-forward | The old "at most once per tick" decoupled rate from abundance, so there was no stable equilibrium to tune to (rate ∝ concentration is the negative feedback that self-balances populations). Default 1 is byte-identical (no golden change); `max_firings > 1` is opt-in and O(k·n) per rule per tick. |
+| Reaction rate | **particle-centric snapshot transform** (plan.md): `n₀ = particles.len()` at entry; every non-source particle is a center, visited once in id order, first matching rule wins (per center, in config order); products inert until next tick; at most `n₀` firings/tick is structural — no per-rule cap | The old per-rule cap decoupled rate from abundance, so there was no stable equilibrium to tune to (rate ∝ concentration is the negative feedback that self-balances populations). Exhaustive per-center firing keeps rate ∝ abundance with **zero knobs**, and the snapshot makes termination structural (no runaway inside a tick; chains advance one hop per tick). One-time deterministic output change for every transform-using config (golden re-captured); breaking TOML change (`max_firings` rejected). |
 | Death | empty `products` = consume the ingredients and spawn nothing (no `Rng`, energy knobs ignored) | Total count could only grow (sources + splits in, capped fusion out) — the fuel pile-up seen while tuning `config.toml`. Death is the mass sink that balances sources; momentum is discarded by design ("death-with-blast" annihilation is a non-goal, revisit if wanted). |
 | Mobile source particles | each `[[sources]]` entry is a **real, immortal particle** (`is_source`) of its color: placed at `(x, y)` with config velocity `vx`/`vy`, it participates in forces/integrate/wrap/collide like any particle and keeps emitting at `rate` from its live position; `transform` never selects it (no rule can consume or delete a source) | A stationary emitter is a point of eternal "magic"; making it a particle lets sources drift, be herded by the chemistry, and leave trails, while "can't be deleted" keeps the mass inflow guaranteed. `vx`/`vy` are the velocity vector (no trig in the resolved config — cross-machine determinism). Sources draw no `Rng` (velocity is config, not sampled), so the draw order is unchanged. One-time deterministic output change for configs **with sources** (golden re-captured; source-free configs are bit-identical). |
 | Dropped: thermal bath / emitter jets | mechanisms 4 (`temperature`) and 5 (directional emitter jets) from the exothermic discussion are **not** implemented | Recoil/blast proved sufficient to restore motion; revisit separately if they don't (plan.md §10). |

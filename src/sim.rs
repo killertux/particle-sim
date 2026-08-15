@@ -80,6 +80,23 @@ pub struct Sim {
     /// via [`Sim::collide_cell_size`]). Separate from `hash` so a tick never
     /// reallocates either grid when the two cell sizes differ (ARCHITECTURE.md §6).
     collide_hash: SpatialHash,
+    /// Reused transform bookkeeping: `dead[i]` marks a tick-snapshot original
+    /// (`i < n₀`) as consumed this tick. Removal is deferred to a single
+    /// mark-and-compact at the end of `transform` (no per-firing `Vec::remove`,
+    /// which would be O(n²) under exhaustive death).
+    dead: Vec<bool>,
+    /// Reused per-color ascending-index lists over the tick snapshot `[0..n₀)`
+    /// (products appended during the pass are never in them). `first_partner`
+    /// scans the relevant color's list, skipping dead/source/selected entries.
+    by_color: Vec<Vec<usize>>,
+    /// Reused prefix-sum buffer for `compact_dead`'s source-index fixup (no
+    /// per-tick allocation).
+    shift_buf: Vec<u32>,
+    /// Precomputed once from the (static) config: `rules_by_color[c]` holds the
+    /// indices — in config order, deduplicated — of every rule whose
+    /// `ingredients` mention color `c`. Only these rules can be seeded by a
+    /// center of color `c`, so the center loop tries exactly the relevant rules.
+    rules_by_color: Vec<Vec<usize>>,
 }
 
 impl Sim {
@@ -142,6 +159,22 @@ impl Sim {
         }
         let source_acc = vec![0.0; cfg.sources.len()];
         let workers = cfg.workers as usize;
+        let by_color: Vec<Vec<usize>> = vec![Vec::new(); cfg.palette.len()];
+        // Rules that can be seeded by a center of each color, in config order,
+        // deduplicated (a rule whose ingredients mention a color twice is tried
+        // once per center — first match wins either way, so the duplicate is
+        // only wasteful).
+        let rules_by_color = {
+            let mut rbc: Vec<Vec<usize>> = vec![Vec::new(); cfg.palette.len()];
+            for (r, t) in cfg.transformations.iter().enumerate() {
+                for ing in &t.ingredients {
+                    if !rbc[ing.color_index].contains(&r) {
+                        rbc[ing.color_index].push(r);
+                    }
+                }
+            }
+            rbc
+        };
         Sim {
             cfg,
             particles,
@@ -154,6 +187,10 @@ impl Sim {
             collide_pair_bufs: vec![Vec::new(); workers],
             hash: SpatialHash::default(),
             collide_hash: SpatialHash::default(),
+            dead: Vec::new(),
+            by_color,
+            shift_buf: Vec::new(),
+            rules_by_color,
         }
     }
 
@@ -466,270 +503,354 @@ impl Sim {
         }
     }
 
-    /// Tick step 6 — transform: apply transformation rules greedily in config
-    /// order. A rule fires when its ingredients can be matched as a set of
-    /// particles that are mutually within `rule.radius` (default `min_radius`,
-    /// the rest distance) — not hard-core overlap.
+    /// Tick step 6 — transform: a **particle-centric snapshot pass** over the
+    /// tick-start particle set. `n₀ = particles.len()` is recorded at entry;
+    /// only particles `[0..n₀)` are eligible to be reaction **centers** and
+    /// only they can be selected as ingredients. Products spawned during the
+    /// pass (indices `>= n₀`) are inert this tick — neither centers nor
+    /// partners — and participate starting next tick, so a reaction chain
+    /// `A → B → C` advances **one hop per tick** (no same-tick feed-forward).
     ///
-    /// Each rule fires **up to `max_firings` times** per tick (default `1`),
-    /// re-running the greedy match each time and stopping at the first miss;
-    /// a firing's products are visible to the next firing of the same rule
-    /// (within-rule feed-forward) and to later rules.
+    /// Every non-source center is visited **exactly once in id order**; the
+    /// rules that mention its color are tried in config order, and the **first**
+    /// rule whose ingredients the center can seed a full clique for fires and
+    /// consumes it. A particle is consumed by at most one firing, and there is
+    /// no per-rule or global firing cap — **at most `n₀` firings per tick** is
+    /// structural (the snapshot is finite and each firing consumes its center).
     ///
     /// Each firing is **momentum-conserving and (optionally) exothermic**
     /// (plan.md "Mass (weight) + momentum" §2.3): momentum is `p = m·v` with
     /// per-color masses from the config. The products spawn with
     /// `v_share = P / M_out` where `P` is the consumed particles'
-    /// **mass-weighted** momentum summed in `selected` order and `M_out` is the
-    /// products' total mass — i.e. the reactants' center-of-mass velocity, so
-    /// total output momentum `= v_share · M_out = P` mathematically (in f32,
-    /// to within rounding of the per-product `m_j · v_share` terms; exact when
-    /// every mass is 1) for every firing
-    /// (a fusion carries the reactants' momentum, a decay splits it by mass).
-    /// `release_speed > 0` then adds **equal-and-opposite momentum impulses**
-    /// of magnitude `I` (so they conserve momentum under unequal masses, and
-    /// are bit-identical to the old velocity kicks when every mass is 1):
-    /// multi-product rules recoil the first two products
-    /// `Δv = ± I·û/m` along a random axis (one `Rng` draw per firing — part
-    /// of the determinism tuple, after `emit`'s draws), and single-product
-    /// rules blast the product and the lowest-index neighbor within
-    /// `blast_radius` apart along the geometric axis (`Δv = -I·û/m_a` and
-    /// `+I·û/m_j`; no `Rng` draw).
+    /// **mass-weighted** momentum summed in `selected` order (`selected =
+    /// [center, partners in rule order]`) and `M_out` is the products' total
+    /// mass — i.e. the reactants' center-of-mass velocity, so total output
+    /// momentum `= v_share · M_out = P` mathematically (in f32, to within
+    /// rounding of the per-product `m_j · v_share` terms; exact when every mass
+    /// is 1) for every firing (a fusion carries the reactants' momentum, a
+    /// decay splits it by mass). `release_speed > 0` then adds
+    /// **equal-and-opposite momentum impulses** of magnitude `I` (so they
+    /// conserve momentum under unequal masses, and are bit-identical to the old
+    /// velocity kicks when every mass is 1): multi-product rules recoil the
+    /// first two products `Δv = ± I·û/m` along a random axis (one `Rng` draw
+    /// per firing — part of the determinism tuple, in center-id × rule-order
+    /// firing order, after `emit`'s draws), and single-product rules blast the
+    /// product and the lowest-index live neighbor within `blast_radius` apart
+    /// along the geometric axis (`Δv = -I·û/m_a` and `+I·û/m_j`; no `Rng`
+    /// draw). Consumed-but-not-yet-removed originals (marked dead) are not
+    /// blast candidates — under the old immediate-removal model they were gone
+    /// before a later firing could see them.
     ///
     /// A rule with **empty `products` is death**: the matched ingredients
     /// vanish and nothing is spawned (their momentum is discarded — the mass
     /// sink). Death fires take no `Rng` and ignore `release_speed` /
     /// `blast_radius`.
+    ///
+    /// Consumption is recorded in `dead[]` and the removal is deferred to one
+    /// O(n) mark-and-compact ([`Sim::compact_dead`]) at the end, which also
+    /// shifts `source_indices` — sources are immortal (never centers, never
+    /// partners, never dead), so the fixup is exact and they stay ascending.
     fn transform(&mut self) {
         if self.cfg.transformations.is_empty() {
             return;
         }
+        let n0 = self.particles.len(); // snapshot
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
 
-        for rule in &self.cfg.transformations {
-            // Reaction distance squared: ingredients must be mutually within
-            // `rule.radius` (default `min_radius`, the rest distance) to react.
-            let r2 = rule.radius * rule.radius;
-            // Fire up to `max_firings` times per tick, re-running the greedy
-            // match each time; a firing's products are visible to the NEXT
-            // firing of the same rule (within-rule feed-forward) and to later
-            // rules. The default `max_firings = 1` runs the body exactly once,
-            // byte-identical to the pre-feature single-firing behavior.
-            for _ in 0..rule.max_firings {
-                // Greedily build a matching set of mutually-in-radius particles:
-                // for each ingredient (in rule order), take the first unselected
-                // particle of that color within `rule.radius` of every particle
-                // so far.
-                let mut selected: Vec<usize> = Vec::new();
-                let mut complete = true;
-                'rules: for ingredient in &rule.ingredients {
-                    for _ in 0..ingredient.quantity {
-                        let idx = self.particles.iter().enumerate().find_map(|(i, p)| {
-                            if selected.contains(&i) {
-                                return None;
-                            }
-                            // Sources are immortal: never selected as
-                            // ingredients, so no rule can consume or delete a
-                            // source particle (they still feel forces,
-                            // collisions, and blasts).
-                            if p.is_source {
-                                return None;
-                            }
-                            if p.color_index != ingredient.color_index as u32 {
-                                return None;
-                            }
-                            let touching = selected.iter().all(|&s| {
-                                let q = &self.particles[s];
-                                let dx = wrap_delta(p.x - q.x, x_size);
-                                let dy = wrap_delta(p.y - q.y, y_size);
-                                dx * dx + dy * dy <= r2
-                            });
-                            touching.then_some(i)
-                        });
-                        match idx {
-                            Some(i) => selected.push(i),
-                            None => {
-                                complete = false;
-                                break 'rules;
-                            }
-                        }
-                    }
-                }
+        // dead[i] == true => snapshot original i was consumed this tick.
+        self.dead.clear();
+        self.dead.resize(n0, false);
+        // by_color[c] = ascending indices (0..n0) of color c, reused across
+        // ticks; products are never in it, and dead entries are skipped by the
+        // dead[] check, so there are no stale-index problems.
+        for list in &mut self.by_color {
+            list.clear();
+        }
+        for i in 0..n0 {
+            self.by_color[self.particles[i].color_index as usize].push(i);
+        }
 
-                if !complete {
-                    break; // no match → stop firing this rule, move to the next
+        // One pass over the snapshot: centers in id order, rules in config
+        // order, first match wins.
+        for i in 0..n0 {
+            if self.dead[i] || self.particles[i].is_source {
+                continue;
+            }
+            let center_color = self.particles[i].color_index as usize;
+            for &r in &self.rules_by_color[center_color] {
+                if let Some(selected) = self.try_match(r, i, x_size, y_size) {
+                    self.fire(r, &selected, x_size, y_size);
+                    break; // first match wins
                 }
+            }
+        }
 
-                // Spawn the products at the toroidal centroid of the consumed
-                // particles: the average position, computed relative to the
-                // first selected particle via wrap_delta so it is correct
-                // across the seam (the plain average of wrapped coordinates is
-                // not).
-                let first = selected[0];
-                let p0x = self.particles[first].x;
-                let p0y = self.particles[first].y;
-                let mut sx = 0.0f32;
-                let mut sy = 0.0f32;
-                for &s in &selected {
-                    sx += wrap_delta(self.particles[s].x - p0x, x_size);
-                    sy += wrap_delta(self.particles[s].y - p0y, y_size);
-                }
-                let count = selected.len() as f32;
-                let cx = wrap_pos(p0x + sx / count, x_size);
-                let cy = wrap_pos(p0y + sy / count, y_size);
+        self.compact_dead(n0);
+    }
 
-                // Mechanism 1 — momentum-conserving product velocity: the
-                // consumed particles' **mass-weighted** total momentum `P`
-                // (momentum = m·v, summed in `selected` order) is shared over
-                // the products via `v_share = P / M_out` where `M_out` is the
-                // products' total mass — the reactants' center-of-mass
-                // velocity, so `Σ m_j·v_share = M_out · v_share = P`
-                // mathematically (in f32, to within rounding of the per-product
-                // `m_j · v_share` terms; exact when every mass is 1) and no COM
-                // drift is introduced. No `Rng` draw. `M_out > 0`
-                // for every non-death rule (masses are `> 0` and each product
-                // `quantity >= 1`); the death branch continues before the
-                // division. `masses` borrows `cfg`, disjoint from `particles`.
-                let masses = &self.cfg.masses;
-                let mut px = 0.0f32;
-                let mut py = 0.0f32;
-                for &s in &selected {
-                    let m = masses[self.particles[s].color_index as usize];
-                    px += m * self.particles[s].vx;
-                    py += m * self.particles[s].vy;
-                }
-                let m_out: f32 = rule
-                    .products
-                    .iter()
-                    .map(|p| masses[p.color_index] * p.quantity as f32)
-                    .sum();
-
-                // Remove consumed particles (descending so indices stay valid).
-                // Sources are never selected, so no removed index can equal a
-                // source index; each removal only shifts source indices that
-                // are greater than it (they stay ascending).
-                let mut descending = selected;
-                descending.sort_unstable_by(|a, b| b.cmp(a));
-                for s in descending {
-                    self.particles.remove(s);
-                    for si in &mut self.source_indices {
-                        if *si > s {
-                            *si -= 1;
-                        }
-                    }
-                }
-
-                if rule.products.is_empty() {
-                    // Death (empty `products`): the ingredients vanish and
-                    // nothing is spawned. Their momentum is discarded — this is
-                    // the intended mass/energy sink. No `v_share`, no recoil,
-                    // no blast, and **no `Rng` draw** (`release_speed` /
-                    // `blast_radius` are ignored for empty-product rules).
-                    // (Checked structurally rather than via `m_out == 0.0`, so
-                    // a future rule with zero-mass products can't be
-                    // misread as death.)
+    /// Seeded greedy match **anchored at the center**: `selected` order is
+    /// fixed and part of the determinism tuple — `selected = [center, partners
+    /// in rule order]`. The center fills the **first** ingredient slot whose
+    /// color matches it; every remaining copy is filled by [`Sim::first_partner`]
+    /// (the first ascending-index, non-dead, non-source, not-yet-selected
+    /// particle of that color within `rule.radius` of every selected particle).
+    /// Fails (returns `None`) when any slot cannot be filled.
+    fn try_match(
+        &self,
+        rule_idx: usize,
+        center: usize,
+        x_size: f32,
+        y_size: f32,
+    ) -> Option<Vec<usize>> {
+        let rule = &self.cfg.transformations[rule_idx];
+        let r2 = rule.radius * rule.radius;
+        let center_color = self.particles[center].color_index;
+        let mut selected = vec![center];
+        let mut center_used = false;
+        for ing in &rule.ingredients {
+            for _ in 0..ing.quantity {
+                if !center_used && ing.color_index as u32 == center_color {
+                    center_used = true; // the center itself fills its first slot
                     continue;
                 }
-                let v_share_x = px / m_out;
-                let v_share_y = py / m_out;
+                let j = self.first_partner(ing.color_index, &selected, r2, x_size, y_size)?;
+                selected.push(j);
+            }
+        }
+        Some(selected)
+    }
 
-                // Spawn the products in rule order; record the first two
-                // spawned indices for the recoil below (product[0] /
-                // product[1]).
-                let mut first_idx: Option<usize> = None;
-                let mut second_idx: Option<usize> = None;
-                for product in &rule.products {
-                    for _ in 0..product.quantity {
-                        let idx = self.particles.len();
-                        if first_idx.is_none() {
-                            first_idx = Some(idx);
-                        } else if second_idx.is_none() {
-                            second_idx = Some(idx);
-                        }
-                        self.particles.push(Particle {
-                            id: self.next_id,
-                            color_index: product.color_index as u32,
-                            x: cx,
-                            y: cy,
-                            vx: v_share_x,
-                            vy: v_share_y,
-                            is_source: false,
-                        });
-                        self.next_id += 1;
-                    }
+    /// First (ascending index) non-dead, non-source, not-yet-selected particle
+    /// of `color` within `rule.radius²` of every particle already in `selected`
+    /// — bit-for-bit the "first unselected particle of that color within radius
+    /// of every selected" greedy of the old rule-centric pass, restricted to the
+    /// snapshot and filtered by color.
+    fn first_partner(
+        &self,
+        color: usize,
+        selected: &[usize],
+        r2: f32,
+        x_size: f32,
+        y_size: f32,
+    ) -> Option<usize> {
+        for &j in &self.by_color[color] {
+            if self.dead[j] || self.particles[j].is_source || selected.contains(&j) {
+                continue;
+            }
+            let p = &self.particles[j];
+            let touching = selected.iter().all(|&s| {
+                let q = &self.particles[s];
+                let dx = wrap_delta(p.x - q.x, x_size);
+                let dy = wrap_delta(p.y - q.y, y_size);
+                dx * dx + dy * dy <= r2
+            });
+            if touching {
+                return Some(j);
+            }
+        }
+        None
+    }
+
+    /// Execute one firing of rule `rule_idx` with the matched `selected` set
+    /// (all snapshot originals `[0..n₀)`, `selected[0]` the center): mark the
+    /// consumed particles dead, spawn the products at the toroidal centroid,
+    /// and apply the momentum/recoil/blast mechanisms. The body is the old
+    /// firing body, with removal deferred: nothing is `Vec::remove`d here —
+    /// [`Sim::compact_dead`] drops the dead at the end of the pass.
+    fn fire(&mut self, rule_idx: usize, selected: &[usize], x_size: f32, y_size: f32) {
+        let rule = &self.cfg.transformations[rule_idx];
+
+        // Spawn the products at the toroidal centroid of the consumed
+        // particles: the average position, computed relative to the first
+        // selected particle (the center) via wrap_delta so it is correct
+        // across the seam (the plain average of wrapped coordinates is not).
+        let first = selected[0];
+        let p0x = self.particles[first].x;
+        let p0y = self.particles[first].y;
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for &s in selected {
+            sx += wrap_delta(self.particles[s].x - p0x, x_size);
+            sy += wrap_delta(self.particles[s].y - p0y, y_size);
+        }
+        let count = selected.len() as f32;
+        let cx = wrap_pos(p0x + sx / count, x_size);
+        let cy = wrap_pos(p0y + sy / count, y_size);
+
+        // Mechanism 1 — momentum-conserving product velocity: the consumed
+        // particles' **mass-weighted** total momentum `P` (momentum = m·v,
+        // summed in `selected` order) is shared over the products via
+        // `v_share = P / M_out` where `M_out` is the products' total mass — the
+        // reactants' center-of-mass velocity, so
+        // `Σ m_j·v_share = M_out · v_share = P` mathematically (in f32, to
+        // within rounding of the per-product `m_j · v_share` terms; exact when
+        // every mass is 1) and no COM drift is introduced. No `Rng` draw.
+        // `M_out > 0` for every non-death rule (masses are `> 0` and each
+        // product `quantity >= 1`); the death branch continues before the
+        // division. `masses` borrows `cfg`, disjoint from `particles`.
+        let masses = &self.cfg.masses;
+        let mut px = 0.0f32;
+        let mut py = 0.0f32;
+        for &s in selected {
+            let m = masses[self.particles[s].color_index as usize];
+            px += m * self.particles[s].vx;
+            py += m * self.particles[s].vy;
+        }
+        let m_out: f32 = rule
+            .products
+            .iter()
+            .map(|p| masses[p.color_index] * p.quantity as f32)
+            .sum();
+
+        // Mark dead, don't remove: every selected index is a snapshot original
+        // (< n₀), and the O(n) compact at the end of the pass drops them all.
+        for &s in selected {
+            self.dead[s] = true;
+        }
+
+        if rule.products.is_empty() {
+            // Death (empty `products`): the ingredients vanish and nothing is
+            // spawned. Their momentum is discarded — this is the intended
+            // mass/energy sink. No `v_share`, no recoil, no blast, and **no
+            // `Rng` draw** (`release_speed` / `blast_radius` are ignored for
+            // empty-product rules). (Checked structurally rather than via
+            // `m_out == 0.0`, so a future rule with zero-mass products can't be
+            // misread as death.)
+            return;
+        }
+        let v_share_x = px / m_out;
+        let v_share_y = py / m_out;
+
+        // Spawn the products in rule order; record the first two spawned
+        // indices for the recoil below (product[0] / product[1]).
+        let mut first_idx: Option<usize> = None;
+        let mut second_idx: Option<usize> = None;
+        for product in &rule.products {
+            for _ in 0..product.quantity {
+                let idx = self.particles.len();
+                if first_idx.is_none() {
+                    first_idx = Some(idx);
+                } else if second_idx.is_none() {
+                    second_idx = Some(idx);
                 }
+                self.particles.push(Particle {
+                    id: self.next_id,
+                    color_index: product.color_index as u32,
+                    x: cx,
+                    y: cy,
+                    vx: v_share_x,
+                    vy: v_share_y,
+                    is_source: false,
+                });
+                self.next_id += 1;
+            }
+        }
 
-                if rule.release_speed > 0.0
-                    && let Some(a) = first_idx
-                {
-                    match second_idx {
-                        // Mechanism 2 — recoil (multi-product): the first two
-                        // products fly apart along a random unit axis with
-                        // **equal-and-opposite momentum impulses** of magnitude
-                        // `I = release_speed`: `Δv_a = +I·û/m_a`,
-                        // `Δv_b = -I·û/m_b`, so the net momentum change
-                        // `m_a·Δv_a + m_b·Δv_b = 0`. With `m == 1` this is the
-                        // exact old velocity kick (`I·û/1 == I·û`). One `Rng`
-                        // draw per firing (the rejection loop inside
-                        // `random_direction` consumes a variable number of
-                        // samples).
-                        Some(b) => {
-                            let (ux, uy) = random_direction(&mut self.rng);
-                            let ma = masses[self.particles[a].color_index as usize];
-                            let mb = masses[self.particles[b].color_index as usize];
-                            self.particles[a].vx += rule.release_speed * ux / ma;
-                            self.particles[a].vy += rule.release_speed * uy / ma;
-                            self.particles[b].vx -= rule.release_speed * ux / mb;
-                            self.particles[b].vy -= rule.release_speed * uy / mb;
-                        }
-                        // Mechanism 3 — blast (single product): push the
-                        // product and the lowest-index neighbor within
-                        // `blast_radius` apart along the geometric axis with
-                        // equal-and-opposite impulses `Δv_a = -I·û/m_a`,
-                        // `Δv_j = +I·û/m_j` (the neighbor is a pre-existing
-                        // particle, not a product; the whole-system momentum is
-                        // conserved because the impulse is internal and
-                        // equal-and-opposite; no `Rng` draw). With no in-range
-                        // neighbor (or `blast_radius == 0`) the energy is lost:
-                        // no kick, no draw.
-                        None => {
-                            if rule.blast_radius > 0.0 {
-                                let br2 = rule.blast_radius * rule.blast_radius;
-                                let mut kick: Option<usize> = None;
-                                for (j, p) in self.particles.iter().enumerate() {
-                                    if j == a {
-                                        continue;
-                                    }
-                                    let dx = wrap_delta(p.x - cx, x_size);
-                                    let dy = wrap_delta(p.y - cy, y_size);
-                                    let d2 = dx * dx + dy * dy;
-                                    // Coincident particles (d2 == 0) have no
-                                    // defined axis — skipped, like the force
-                                    // step's coincident-pair skip.
-                                    if d2 > 0.0 && d2 <= br2 {
-                                        kick = Some(j);
-                                        break;
-                                    }
-                                }
-                                if let Some(j) = kick {
-                                    let dx = wrap_delta(self.particles[j].x - cx, x_size);
-                                    let dy = wrap_delta(self.particles[j].y - cy, y_size);
-                                    let inv = 1.0 / (dx * dx + dy * dy).sqrt();
-                                    let (ux, uy) = (dx * inv, dy * inv);
-                                    let ma = masses[self.particles[a].color_index as usize];
-                                    let mj = masses[self.particles[j].color_index as usize];
-                                    self.particles[a].vx -= rule.release_speed * ux / ma;
-                                    self.particles[a].vy -= rule.release_speed * uy / ma;
-                                    self.particles[j].vx += rule.release_speed * ux / mj;
-                                    self.particles[j].vy += rule.release_speed * uy / mj;
-                                }
+        if rule.release_speed > 0.0
+            && let Some(a) = first_idx
+        {
+            match second_idx {
+                // Mechanism 2 — recoil (multi-product): the first two products
+                // fly apart along a random unit axis with **equal-and-opposite
+                // momentum impulses** of magnitude `I = release_speed`:
+                // `Δv_a = +I·û/m_a`, `Δv_b = -I·û/m_b`, so the net momentum
+                // change `m_a·Δv_a + m_b·Δv_b = 0`. With `m == 1` this is the
+                // exact old velocity kick (`I·û/1 == I·û`). One `Rng` draw per
+                // firing (the rejection loop inside `random_direction` consumes
+                // a variable number of samples), in center-id × rule-order
+                // firing order.
+                Some(b) => {
+                    let (ux, uy) = random_direction(&mut self.rng);
+                    let ma = masses[self.particles[a].color_index as usize];
+                    let mb = masses[self.particles[b].color_index as usize];
+                    self.particles[a].vx += rule.release_speed * ux / ma;
+                    self.particles[a].vy += rule.release_speed * uy / ma;
+                    self.particles[b].vx -= rule.release_speed * ux / mb;
+                    self.particles[b].vy -= rule.release_speed * uy / mb;
+                }
+                // Mechanism 3 — blast (single product): push the product and
+                // the lowest-index **live** neighbor within `blast_radius`
+                // apart along the geometric axis with equal-and-opposite
+                // impulses `Δv_a = -I·û/m_a`, `Δv_j = +I·û/m_j` (the neighbor
+                // is a pre-existing particle, not a product; the whole-system
+                // momentum is conserved because the impulse is internal and
+                // equal-and-opposite; no `Rng` draw). Consumed originals
+                // (marked dead, still in the Vec pending compaction) are
+                // skipped — under the old immediate-removal model they were
+                // gone before a later firing could see them. With no in-range
+                // live neighbor (or `blast_radius == 0`) the energy is lost:
+                // no kick, no draw.
+                None => {
+                    if rule.blast_radius > 0.0 {
+                        let br2 = rule.blast_radius * rule.blast_radius;
+                        let mut kick: Option<usize> = None;
+                        for (j, p) in self.particles.iter().enumerate() {
+                            if j == a {
+                                continue;
                             }
+                            // Products (j >= dead.len()) are never dead.
+                            if self.dead.get(j).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let dx = wrap_delta(p.x - cx, x_size);
+                            let dy = wrap_delta(p.y - cy, y_size);
+                            let d2 = dx * dx + dy * dy;
+                            // Coincident particles (d2 == 0) have no defined
+                            // axis — skipped, like the force step's
+                            // coincident-pair skip.
+                            if d2 > 0.0 && d2 <= br2 {
+                                kick = Some(j);
+                                break;
+                            }
+                        }
+                        if let Some(j) = kick {
+                            let dx = wrap_delta(self.particles[j].x - cx, x_size);
+                            let dy = wrap_delta(self.particles[j].y - cy, y_size);
+                            let inv = 1.0 / (dx * dx + dy * dy).sqrt();
+                            let (ux, uy) = (dx * inv, dy * inv);
+                            let ma = masses[self.particles[a].color_index as usize];
+                            let mj = masses[self.particles[j].color_index as usize];
+                            self.particles[a].vx -= rule.release_speed * ux / ma;
+                            self.particles[a].vy -= rule.release_speed * uy / ma;
+                            self.particles[j].vx += rule.release_speed * ux / mj;
+                            self.particles[j].vy += rule.release_speed * uy / mj;
                         }
                     }
                 }
             }
         }
+    }
+
+    /// O(n) mark-and-compact at the end of [`Sim::transform`]: drop every dead
+    /// snapshot original, keeping the survivors in ascending index order (== id
+    /// order) with the tick's products appended after them in spawn order, and
+    /// shift each `source_indices` entry by the number of dead originals before
+    /// it (sources are never dead, so the prefix is exact and the indices stay
+    /// ascending). Ordering guarantee: ids only ever increase, so the compacted
+    /// Vec is still in stable id order — the repo's non-negotiable.
+    fn compact_dead(&mut self, n0: usize) {
+        // shift[i] = number of dead originals strictly before i.
+        self.shift_buf.clear();
+        self.shift_buf.resize(n0, 0);
+        let mut run = 0u32;
+        for (i, slot) in self.shift_buf.iter_mut().enumerate() {
+            *slot = run;
+            if self.dead[i] {
+                run += 1;
+            }
+        }
+        for si in &mut self.source_indices {
+            *si -= self.shift_buf[*si] as usize;
+        }
+        // Keep originals with !dead, then every product (indices >= n0, all
+        // alive).
+        self.particles = std::mem::take(&mut self.particles)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i >= n0 || !self.dead[*i])
+            .map(|(_, p)| p)
+            .collect();
     }
 
     /// Cell size for the force spatial hash: covers the largest force reach —
@@ -1692,16 +1813,16 @@ mod tests {
 
     #[test]
     fn transform_never_consumes_sources() {
-        // A death rule with max_firings = 10 and only two mortal reds next to
-        // the red source: the rule exhausts the mortals and would consume the
-        // source on firing #3 if sources weren't excluded from selection. The
-        // source must survive.
+        // Two mortal reds next to the red source; the exhaustive death rule
+        // consumes both mortals and would consume the source on its next
+        // center if sources weren't excluded from selection. The source must
+        // survive, and `compact_dead` must shift its index to 0.
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 0.0\n\n\
-             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 10\n",
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         // Put everything on one line, mutually within the default radius (20):
@@ -1718,18 +1839,18 @@ mod tests {
 
     #[test]
     fn source_indices_fixup_with_multiple_sources_after_removals() {
-        // Two red sources with four red mortals before them; a max_firings =
-        // 10 death rule consumes every mortal, so both source indices shift
+        // Two red sources with four red mortals before them; the exhaustive
+        // death rule consumes every mortal, so both source indices shift
         // down. (Sources are appended consecutively and nothing is ever
         // inserted between them, so a removal can never land *between* two
-        // sources — the fixup decrements every source index greater than the
-        // removed index.)
+        // sources — the fixup subtracts the dead-before count, which is exact
+        // because sources are never dead.)
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 4\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 10.0\ny = 10.0\nrate = 1.0\n\n\
              [[sources]]\nparticle = \"#ff0000\"\nx = 90.0\ny = 90.0\nrate = 1.0\n\n\
-             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 10\n",
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         assert_eq!(sim.source_indices, vec![4, 5]);
@@ -2343,10 +2464,11 @@ mod tests {
     }
 
     #[test]
-    fn transform_result_feeds_later_rules_same_tick() {
-        // A -> B, then B -> C: one A must yield one C in a single tick,
-        // pinning the feed-forward semantics (rule N's result is visible to
-        // rule N+1 in the same tick).
+    fn transform_chain_advances_one_hop_per_tick() {
+        // A -> B, then B -> C, with one A: the snapshot means products spawned
+        // this tick are inert (neither centers nor partners), so the chain
+        // advances ONE hop per tick — after tick 1 there is one B, after tick
+        // 2 there is one C (no same-tick feed-forward).
         let cfg = test_config(
             "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
@@ -2360,8 +2482,11 @@ mod tests {
         sim.particles[0].y = 10.0;
         sim.tick();
         assert_eq!(sim.particles.len(), 1);
-        assert_eq!(sim.particles[0].color_index, 2);
+        assert_eq!(sim.particles[0].color_index, 1, "one hop: A -> B");
         assert_eq!(sim.particles[0].x, 10.0);
+        sim.tick();
+        assert_eq!(sim.particles.len(), 1);
+        assert_eq!(sim.particles[0].color_index, 2, "second hop: B -> C");
     }
 
     // --- exothermic transforms (plan.md, "Exothermic transformations") ------
@@ -2508,19 +2633,20 @@ mod tests {
     }
 
     #[test]
-    fn max_firings_momentum_conserved_with_unequal_masses() {
-        // `max_firings > 1` × unequal masses: each firing conserves momentum
-        // independently (`v_share = P/M_out` per firing, summed in `selected`
-        // order), so the whole multi-firing transform conserves the total
-        // mass-weighted momentum. Three firings of {red×2 (m=2)} →
-        // {blue (m=3) + green (m=4)} consume all six reds; the six products'
-        // total momentum must equal the six reds' total momentum.
+    fn exhaustive_firings_momentum_conserved_with_unequal_masses() {
+        // Exhaustive (per-center) firings × unequal masses: each firing
+        // conserves momentum independently (`v_share = P/M_out` per firing,
+        // summed in `selected` order), so the whole particle-centric transform
+        // conserves the total mass-weighted momentum. Six reds (m=2) pair up
+        // as centers (0,2,4) with partners (1,3,5) into three firings of
+        // {red×2} → {blue (m=3) + green (m=4)}; the six products' total
+        // momentum must equal the six reds' total momentum.
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 6\nmass = 2.0\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 3.0\n\n\
              [[particles]]\ncolor = \"#00ff00\"\ncount = 0\nmass = 4.0\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }, { particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\nmax_firings = 3\n",
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }, { particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         for (i, p) in sim.particles.iter_mut().enumerate() {
@@ -2558,6 +2684,48 @@ mod tests {
         assert!(
             (p_out - p_in).abs() < 1e-3,
             "multi-firing momentum {p_out} vs {p_in}"
+        );
+    }
+
+    #[test]
+    fn selected_order_is_center_then_partners_in_rule_order() {
+        // The determinism tuple: `selected = [center, partners in rule order]`,
+        // and the center fills the **first** ingredient slot matching its color
+        // — here the rule is `{B x1, A x2}` and the center is an A, so it fills
+        // the *second* slot, leaving the partner order as B then the other A.
+        // `P` is summed in `selected` order, which is f32 non-associative for
+        // these velocities: (1e8 + 1) + (-1e8) == 0, whereas
+        // (1e8 + (-1e8)) + 1 == 1 — so `v_share == 0` pins the order exactly
+        // (any other partner ordering would yield 1.0). All masses are 1.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#00ff00\", quantity = 1 }, { particle = \"#ff0000\", quantity = 2 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        // Particle 0 = the A center (vx = 1e8), particle 1 = the other A
+        // (vx = -1e8), particle 2 = B (vx = 1), on a line within the default
+        // radius (20). `selected` = [center, B, A] = [0, 2, 1], so P is summed
+        // as 1e8 + 1 + (-1e8) == 0.
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[0].vx = 1e8;
+        sim.particles[1].x = 14.0;
+        sim.particles[1].y = 10.0;
+        sim.particles[1].vx = -1e8;
+        sim.particles[2].x = 12.0;
+        sim.particles[2].y = 10.0;
+        sim.particles[2].vx = 1.0;
+        sim.transform();
+        // selected = [center(0), B(2), A(1)]; P = 1e8 + 1 + (-1e8) = 0 in f32,
+        // M_out = 1 -> v_share = 0 (a different partner order gives P = 1).
+        assert_eq!(sim.particles.len(), 1);
+        assert_eq!(sim.particles[0].color_index, 2);
+        assert_eq!(
+            sim.particles[0].vx, 0.0,
+            "summation order must be selected order"
         );
     }
 
@@ -2822,47 +2990,26 @@ mod tests {
         assert!(sim.rng == before);
     }
 
-    // --- reaction-rate scaling (plan.md, "Reaction-rate scaling") -----------
+    // --- particle-centric snapshot transform (plan.md) ----------------------
     //
-    // `max_firings` caps a rule's firings per tick (default 1 == the old
-    // single-firing behavior); empty `products` is death (consume + spawn
-    // nothing). All tests call `transform()` directly with
-    // `initial_speed = 0` / `repel = 0` / `friction = 0` to isolate the
-    // transform semantics, and a quantity-1 single-ingredient rule matches any
-    // particle of that color (no mutual-distance constraint), so counts are
-    // exact.
+    // Each non-source particle is a reaction **center**, visited once per tick
+    // in id order; the first rule (in config order) whose ingredients the
+    // center can seed a full clique for fires and consumes it. Products spawned
+    // this tick are inert until the next tick. All tests call `transform()`
+    // directly (or tick with `initial_speed = 0` / `repel = 0` / `friction =
+    // 0`) to isolate the transform semantics, and a quantity-1 single-ingredient
+    // rule matches any particle of that color (no mutual-distance constraint),
+    // so counts are exact.
 
     #[test]
-    fn max_firings_defaults_to_single_firing() {
-        // Two matching A's, `max_firings` omitted (default 1): the rule fires
-        // exactly once, pinning that the cap defaults to today's behavior.
-        let cfg = test_config(
-            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
-             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
-             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
-        );
-        let mut sim = Sim::new(cfg, 1);
-        sim.particles[0].x = 10.0;
-        sim.particles[0].y = 10.0;
-        sim.particles[1].x = 12.0;
-        sim.particles[1].y = 10.0;
-        sim.transform();
-        // One A consumed, one B spawned; the second A survives.
-        assert_eq!(sim.particles.len(), 2);
-        let colors: Vec<u32> = sim.particles.iter().map(|p| p.color_index).collect();
-        assert!(colors.contains(&0) && colors.contains(&1), "{colors:?}");
-        assert_eq!(colors.iter().filter(|&&c| c == 1).count(), 1);
-    }
-
-    #[test]
-    fn max_firings_fires_up_to_cap() {
-        // `max_firings = 3`, three matches: three firings, three B's.
+    fn every_matching_center_fires_once() {
+        // Three A's, `A -> B`: the rule fires for EVERY A center — one tick
+        // converts all three (exhaustive, not rate-limited).
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 3\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 3\n",
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         for (i, p) in sim.particles.iter_mut().enumerate() {
@@ -2875,13 +3022,18 @@ mod tests {
     }
 
     #[test]
-    fn max_firings_stops_early_on_no_match() {
-        // `max_firings = 5` but only two matches: fires twice, stops early.
+    fn first_matching_rule_wins() {
+        // Two rules `A -> B` and `A -> C`: an A center tries rules in config
+        // order and fires the FIRST match (producing B); the second rule never
+        // consumes it. With two A's both convert to B — no C at all (the old
+        // rule-centric pass would have fired rule 1 once and rule 2 once).
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
              [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 5\n",
+             [[particles-transformations]]\nproducts = [{ particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         sim.particles[0].x = 10.0;
@@ -2890,41 +3042,73 @@ mod tests {
         sim.particles[1].y = 10.0;
         sim.transform();
         assert_eq!(sim.particles.len(), 2);
-        assert!(sim.particles.iter().all(|p| p.color_index == 1));
+        assert!(
+            sim.particles.iter().all(|p| p.color_index == 1),
+            "both A's must fire the first rule, producing only B's"
+        );
     }
 
     #[test]
-    fn max_firings_within_rule_feed_forward() {
-        // `1 A -> 1 B, max_firings = 2` with one A: fires once — B is not an
-        // ingredient, so the second firing finds no match (feed-forward does
-        // not create matches out of thin air).
+    fn self_feeding_rule_grows_across_ticks() {
+        // `1 A -> 2 A` with one A: each tick every A center fires once, so the
+        // count doubles per tick — 1 -> 2 -> 4 — bounded per tick (no in-tick
+        // runaway: the products of one tick are the centers of the next).
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
-             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 2\n",
+             [[particles-transformations]]\nproducts = [{ particle = \"#ff0000\", quantity = 2 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         sim.particles[0].x = 10.0;
         sim.particles[0].y = 10.0;
-        sim.transform();
-        assert_eq!(sim.particles.len(), 1);
-        assert_eq!(sim.particles[0].color_index, 1);
-
-        // Self-feeding `1 A -> 2 A, max_firings = 3` with one A: each firing
-        // consumes one A and spawns two, so the count grows by 1 per firing —
-        // bounded by the cap: 1 + 3 = 4 A's, deterministically.
-        let cfg = test_config(
-            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
-             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
-             [[particles-transformations]]\nproducts = [{ particle = \"#ff0000\", quantity = 2 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 3\n",
-        );
-        let mut sim = Sim::new(cfg, 1);
-        sim.particles[0].x = 10.0;
-        sim.particles[0].y = 10.0;
-        sim.transform();
+        sim.tick();
+        assert_eq!(sim.particles.len(), 2);
+        assert!(sim.particles.iter().all(|p| p.color_index == 0));
+        sim.tick();
         assert_eq!(sim.particles.len(), 4);
         assert!(sim.particles.iter().all(|p| p.color_index == 0));
+    }
+
+    #[test]
+    fn snapshot_products_are_not_partners_same_tick() {
+        // Rule 1 `A -> B`, rule 2 `B + C -> D`, with a tick-start C and **no**
+        // tick-start B: rule 2 must NOT fire — the B produced by rule 1 this
+        // tick is a snapshot product, not selectable as rule 2's partner. With
+        // a tick-start B present, rule 2 does fire.
+        let base = "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\ncount = {b}\n\n\
+                    [[particles]]\ncolor = \"#0000ff\"\ncount = 1\n\n\
+                    [[particles]]\ncolor = \"#ffff00\"\ncount = 0\n\n\
+                    [[particles-transformations]]\nproducts = [{ particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n\n\
+                    [[particles-transformations]]\nproducts = [{ particle = \"#ffff00\", quantity = 1 }]\ningredients = [{ particle = \"#00ff00\", quantity = 1 }, { particle = \"#0000ff\", quantity = 1 }]\n";
+
+        // No tick-start B: rule 2 cannot seed its B slot.
+        let mut sim = Sim::new(test_config(&base.replace("{b}", "0")), 1);
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = 10.0 + i as f32 * 2.0; // A, C on a line, mutually in radius
+            p.y = 10.0;
+        }
+        sim.transform();
+        assert_eq!(sim.particles.len(), 2);
+        let colors: Vec<u32> = sim.particles.iter().map(|p| p.color_index).collect();
+        assert!(colors.contains(&1) && colors.contains(&2), "{colors:?}");
+        assert!(
+            !colors.contains(&3),
+            "no D: the same-tick B product must not seed rule 2, {colors:?}"
+        );
+
+        // With a tick-start B, rule 2 fires and produces D.
+        let mut sim2 = Sim::new(test_config(&base.replace("{b}", "1")), 1);
+        for (i, p) in sim2.particles.iter_mut().enumerate() {
+            p.x = 10.0 + i as f32 * 2.0; // A, B, C on a line, mutually in radius
+            p.y = 10.0;
+        }
+        sim2.transform();
+        assert!(
+            sim2.particles.iter().any(|p| p.color_index == 3),
+            "a tick-start B must let rule 2 fire and produce D"
+        );
     }
 
     #[test]
@@ -2972,13 +3156,13 @@ mod tests {
     }
 
     #[test]
-    fn death_rule_max_firings_removes_at_most_cap_per_tick() {
-        // `max_firings = 3` on a death rule with five A's: three firings, so
-        // exactly three A's are removed and two survive.
+    fn death_rule_removes_every_matching_particle_per_tick() {
+        // An exhaustive death rule with five A's: every A center is consumed in
+        // one tick — all five vanish (no per-rule firing cap).
         let cfg = test_config(
             "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
              [[particles]]\ncolor = \"#ff0000\"\ncount = 5\n\n\
-             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 3\n",
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
         );
         let mut sim = Sim::new(cfg, 1);
         for (i, p) in sim.particles.iter_mut().enumerate() {
@@ -2986,20 +3170,19 @@ mod tests {
             p.y = 10.0;
         }
         sim.transform();
-        assert_eq!(sim.particles.len(), 2);
-        assert!(sim.particles.iter().all(|p| p.color_index == 0));
+        assert_eq!(sim.particles.len(), 0, "all five A's consumed");
     }
 
     #[test]
-    fn max_firings_multi_firing_is_deterministic() {
-        // A max_firings > 1 config (source-fed, so the particle count and the
-        // number of firings vary per tick) reproduces byte-identical state
+    fn particle_centric_transform_is_deterministic() {
+        // A source-fed config (so the particle count and the number of firings
+        // vary per tick — the exhaustive path) reproduces byte-identical state
         // across two same-seed runs (extends same_seed_is_deterministic).
         let toml = "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
                     [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\n\n\
-                    [[particles-transformations]]\nproducts = [{ particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 4\n";
+                    [[particles-transformations]]\nproducts = [{ particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n";
         let cfg = test_config(toml);
         let mut a = Sim::new(cfg.clone(), 777);
         let mut b = Sim::new(cfg, 777);
@@ -3008,6 +3191,35 @@ mod tests {
             b.tick();
             assert_eq!(snapshot(&a), snapshot(&b), "states diverged");
         }
+    }
+
+    #[test]
+    fn compact_dead_preserves_id_order() {
+        // A mix of consumed originals, a surviving original, and products: the
+        // final Vec must be strictly in id order (survivors first, then the
+        // tick's products in spawn order). Five reds at 2-unit spacing, rule
+        // {red x2} -> {blue} with radius 4: centers 0 and 2 consume partners 1
+        // and 3; center 4 has no partner left (0..3 dead) and survives; two
+        // blue products are appended.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 5\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\nradius = 4.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = 10.0 + i as f32 * 2.0;
+            p.y = 10.0;
+        }
+        sim.transform();
+        let ids: Vec<u64> = sim.particles.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![4, 5, 6], "survivors then products, id order");
+        // The surviving original keeps its color; the products are blue.
+        assert_eq!(sim.particles[0].color_index, 0);
+        assert!(sim.particles[1..].iter().all(|p| p.color_index == 1));
+        // Strictly increasing ids (== stable id order invariant).
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
     }
 
     #[test]
@@ -3229,7 +3441,12 @@ mod tests {
         // (was 0.5) and this config omits `friction`, so every trajectory
         // shifted; golden re-captured from the post-mass tree. The change is
         // friction-default, not mass: a copy of this config with an explicit
-        // `friction = 0.5` line reproduces the previous golden.
+        // `friction = 0.5` line reproduces the previous golden. The
+        // **particle-centric snapshot transform** (plan.md) removed
+        // `max_firings`: the `red → green` rule is now exhaustive (it fires
+        // for every red center per tick instead of once), so every trajectory
+        // shifted; `release_speed = 0` keeps the placement/emission `Rng`
+        // sequence unchanged. Golden re-captured from the post-snapshot tree.
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -3241,82 +3458,82 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (10, 0, 3.2452939, 66.09526, -0.93006873, 4.2187243),
-            (11, 0, 98.66163, 8.533091, 0.74684584, 5.612181),
-            (12, 0, 30.114733, 37.110245, -1.6004442, 1.1908765),
-            (13, 0, 58.631504, 0.62703013, 2.4126086, 2.2069833),
-            (14, 0, 29.071243, 23.052616, 0.0, 0.0),
-            (15, 0, 82.75187, 33.32978, 0.6721402, -2.5934973),
-            (16, 0, 45.569683, 47.482224, 0.0, 0.0),
-            (17, 0, 55.56755, 27.681108, -5.9044104, 5.446274),
-            (18, 0, 66.9461, 3.6701717, 1.3776737, 1.909698),
-            (19, 0, 11.877818, 18.316628, -1.3063662, -2.642689),
-            (20, 0, 87.46181, 22.028965, -6.7909307, -5.726843),
-            (21, 0, 26.821644, 27.380516, -1.8620995, 1.7857158),
-            (22, 0, 51.765503, 30.450613, 3.9525154, 0.19385733),
-            (23, 0, 21.493996, 22.070202, -3.1727693, -0.10979362),
-            (24, 0, 94.33682, 73.22339, -2.5577261, -1.1237739),
-            (25, 0, 19.09192, 26.526821, -5.4999833, 0.9487897),
-            (26, 0, 74.250885, 60.11634, -1.8195324, -8.362827),
-            (27, 0, 24.51668, 69.64357, -3.4201896, -2.3073235),
-            (28, 0, 5.2926135, 91.49987, -5.0951014, 1.1152594),
-            (29, 0, 36.474434, 69.7667, 2.3814318, 2.273381),
-            (30, 1, 63.382595, 32.638897, -3.361595, 2.9727938),
-            (31, 1, 53.807014, 94.9176, -2.2254512, -3.140949),
-            (32, 1, 39.471035, 42.467045, 1.2900616, -3.0509589),
-            (33, 1, 82.02137, 39.32925, -0.053944558, -0.92343056),
-            (34, 1, 92.08812, 77.60829, -4.0599003, -0.359943),
-            (35, 1, 20.380505, 76.535194, 11.836022, 1.375323),
-            (36, 1, 79.90371, 43.001244, -0.40176088, -0.105990425),
-            (37, 1, 44.469173, 5.3574905, -5.8512588, -3.2060328),
-            (38, 1, 77.9739, 46.5116, -0.4778528, -0.10518767),
-            (39, 1, 53.857105, 69.09156, 6.6590123, -4.0906577),
-            (40, 1, 54.053986, 12.955232, 0.31010258, -1.1880372),
-            (41, 1, 7.3684225, 43.720974, 2.7570958, 0.31420788),
-            (42, 1, 64.96846, 39.2301, 1.3968072, -1.0066892),
-            (43, 1, 81.54881, 88.99649, -3.695111, -2.336688),
-            (44, 1, 61.003445, 82.76897, -3.2935834, 3.1888304),
-            (45, 1, 60.469864, 39.96124, 0.11516744, -2.0079923),
-            (46, 1, 11.409911, 41.945, 4.489663, 0.49951363),
-            (47, 1, 92.56356, 40.95584, -1.7025473, 2.452612),
-            (48, 1, 26.370272, 20.102234, 0.0, 0.0),
-            (49, 1, 96.43929, 54.280636, -2.970059, -1.8224462),
-            (50, 1, 86.58227, 44.008152, -2.413486, 5.6998196),
-            (51, 1, 82.58678, 73.47619, -3.9402428, 1.4201846),
-            (52, 1, 81.5323, 66.20006, -3.0323193, -2.2582946),
-            (53, 1, 86.6155, 92.68902, 3.7414775, -5.415213),
-            (54, 1, 94.21013, 50.03608, -4.1722717, -2.644871),
-            (55, 1, 84.540504, 49.02149, -2.3597004, -0.63785976),
-            (56, 1, 26.099499, 46.860943, -4.5958943, 3.5963318),
-            (57, 1, 77.857925, 13.716755, 4.6095657, -0.8430707),
-            (58, 1, 84.77967, 58.081223, -2.8457348, -0.7561974),
-            (59, 1, 18.654371, 88.58737, 2.7623808, 1.5559944),
-            (60, 0, 59.118587, 58.068077, 0.0, 0.0),
-            (61, 0, 45.953968, 54.25215, 0.0, 0.0),
-            (62, 1, 66.14554, 8.289881, -2.1484025, 4.2257147),
-            (63, 0, 48.93489, 43.967854, 0.0, 0.0),
-            (64, 0, 49.174637, 51.966232, 0.0, 0.0),
-            (65, 1, 78.23007, 23.693676, -1.4813297, 3.9426908),
-            (66, 0, 58.13809, 51.147686, 0.0, 0.0),
-            (67, 1, 66.34917, 19.110712, -0.580179, 3.303115),
-            (68, 0, 57.796623, 42.93468, 0.0, 0.0),
-            (69, 0, 54.999763, 48.13427, 0.0, 0.0),
-            (70, 1, 35.352688, 49.89481, -2.7156355, -1.8121248),
-            (71, 0, 49.588425, 47.914104, 0.0, 0.0),
-            (72, 1, 81.39011, 7.9543834, -0.9180248, 7.4856358),
-            (73, 0, 57.888466, 46.933624, 0.0, 0.0),
-            (74, 0, 53.465298, 44.332138, 1.1189718, -1.2258807),
-            (75, 1, 99.57581, 80.42355, -7.4470563, 0.10447122),
-            (76, 0, 51.779583, 50.587086, 0.0, 0.0),
-            (77, 1, 55.482025, 22.573845, 1.9070255, 1.9472358),
-            (78, 0, 49.37122, 57.297295, 0.0, 0.0),
-            (79, 0, 52.26498, 54.535748, 0.0, 0.0),
-            (80, 1, 73.162735, 69.89136, 1.9138391, 1.924861),
-            (81, 0, 53.87468, 52.303265, 0.0, 0.0),
-            (82, 1, 18.071354, 43.895046, -0.73642224, -0.8942401),
-            (83, 0, 58.15617, 56.63107, 0.0, 0.0),
-            (84, 0, 55.52163, 53.62122, 0.0, 0.0),
-            (85, 1, 12.172332, 58.309338, -1.9476122, -2.7928057),
+            (30, 1, 63.78319, 31.67992, -2.6863506, 1.2329807),
+            (31, 1, 54.573643, 95.23676, -0.72436535, -2.394333),
+            (32, 1, 39.685387, 42.759754, 1.7066921, -2.540763),
+            (33, 1, 81.320244, 39.517406, -1.1068482, -0.567773),
+            (34, 1, 92.98057, 77.34159, -1.3889505, -0.035591602),
+            (35, 1, 19.264578, 77.3873, 8.767993, 3.723711),
+            (36, 1, 79.555916, 43.175106, -0.16643338, 0.005289516),
+            (37, 1, 44.772408, 4.583076, -5.295583, -5.752598),
+            (38, 1, 77.99914, 46.87294, -0.19826089, 0.12390762),
+            (39, 1, 54.381344, 70.892395, 7.9659433, -0.5896315),
+            (40, 1, 54.727684, 12.445939, 1.7111155, -3.1768377),
+            (41, 1, 6.8588514, 43.690117, 0.7379964, 0.11755641),
+            (42, 1, 65.104355, 39.37355, 1.7329681, -0.69603205),
+            (43, 1, 81.784294, 89.17616, -2.6664834, -1.0080631),
+            (44, 1, 61.42818, 82.77281, -2.0784185, 3.7295425),
+            (45, 1, 61.144573, 40.17431, 1.5725363, -1.511884),
+            (46, 1, 10.715456, 41.597954, 1.6423495, -0.38643923),
+            (47, 1, 93.44575, 41.087227, 0.8408303, 2.6953976),
+            (48, 1, 26.579212, 19.698101, 0.9195072, -0.73264855),
+            (49, 1, 97.237175, 55.381493, -0.80451035, 0.5786017),
+            (50, 1, 86.37595, 44.144753, -2.2508771, 5.908065),
+            (51, 1, 83.2982, 75.16549, -2.1266468, 4.987256),
+            (52, 1, 81.892586, 68.19844, -2.034979, 1.8255692),
+            (53, 1, 86.41734, 92.849304, 4.0129786, -4.4872127),
+            (54, 1, 95.537575, 51.41909, -0.80394065, -0.09540979),
+            (55, 1, 84.31181, 50.471924, -2.3071637, 2.0635781),
+            (56, 1, 26.030989, 47.08548, -5.019324, 4.0739484),
+            (57, 1, 78.125755, 12.582406, 5.7555285, -4.108896),
+            (58, 1, 84.74376, 59.01793, -2.3334394, 1.1755565),
+            (59, 1, 17.292019, 88.19493, -0.6455098, 1.7017179),
+            (60, 0, 59.21595, 58.426414, 0.0, 0.0),
+            (62, 1, 66.91925, 7.3710976, -0.098326, 1.3617892),
+            (63, 1, 78.21501, 22.273771, -1.0164434, 0.55840194),
+            (64, 1, 66.33963, 18.361519, 0.20731299, 1.2859414),
+            (65, 1, 34.55767, 50.250423, -3.4464903, -0.9049408),
+            (66, 1, 80.899284, 6.67312, -1.345588, 3.9638805),
+            (67, 1, 0.7339143, 81.402435, -5.7591467, 1.891161),
+            (68, 1, 54.48196, 21.577652, 0.7386396, -0.3335125),
+            (69, 1, 72.6927, 70.075584, 1.5112836, 2.860692),
+            (70, 1, 18.859749, 43.943703, 0.35278434, -0.8773707),
+            (71, 1, 13.871169, 58.569168, 1.4723136, -2.300715),
+            (72, 1, 4.4939547, 66.71136, 1.3944724, 5.4215503),
+            (73, 1, 0.058692932, 6.9026427, 3.5249085, 2.2719898),
+            (74, 1, 30.634327, 36.90166, -0.6502378, 0.85512894),
+            (75, 1, 57.371674, 99.96984, -0.152991, 0.06577547),
+            (76, 1, 29.627106, 22.904774, 1.7224061, 0.147345),
+            (77, 1, 82.595245, 33.20353, 0.49999458, -2.9735043),
+            (78, 1, 44.343147, 47.44506, 0.0, 0.0),
+            (79, 1, 54.108376, 26.854225, -8.660197, 3.9592063),
+            (80, 1, 66.28747, 2.9460742, -0.0075565763, -0.2034311),
+            (81, 1, 14.297536, 18.534584, 3.45658, -2.3129566),
+            (82, 1, 87.45268, 22.286535, -6.885735, -5.1303596),
+            (83, 1, 28.009726, 27.158539, 1.2052996, 1.4757916),
+            (84, 1, 49.699257, 29.570602, -0.096427575, -1.2658796),
+            (85, 1, 22.753677, 22.046478, -0.15648222, 0.018795807),
+            (86, 1, 95.1648, 73.310684, -0.8730189, -1.0823251),
+            (87, 1, 20.781404, 26.232243, -2.206835, 0.6349452),
+            (88, 1, 74.29675, 60.472576, -1.6603739, -7.410391),
+            (89, 1, 26.397314, 69.97182, 0.30586204, -1.5057973),
+            (90, 1, 6.839927, 92.37862, -2.1169505, 3.019434),
+            (91, 1, 35.19803, 70.32073, -0.6503763, 3.5484054),
+            (92, 1, 46.138157, 53.950977, 0.0, 0.0),
+            (95, 1, 48.16347, 44.33736, 0.0, 0.0),
+            (96, 1, 50.19149, 55.284527, 0.0, 0.0),
+            (98, 1, 58.238106, 50.995567, 0.0, 0.0),
+            (101, 1, 57.388004, 43.106983, 0.26201218, -0.4311134),
+            (102, 1, 57.75509, 46.995586, 0.0, 0.0),
+            (104, 1, 48.319214, 48.334324, 0.0, 0.0),
+            (107, 1, 54.31216, 46.881824, 0.0, 0.0),
+            (108, 1, 52.131367, 44.32249, 0.0, 0.0),
+            (110, 1, 49.39163, 51.41286, 0.0, 0.0),
+            (113, 1, 54.75972, 51.691074, 0.0, 0.0),
+            (114, 1, 51.293884, 49.69408, 0.0, 0.0),
+            (116, 1, 53.037373, 53.78765, 0.0, 0.0),
+            (119, 1, 56.017273, 58.371376, 0.0, 0.0),
+            (120, 1, 56.479897, 54.398216, 0.0, 0.0),
         ];
         assert_eq!(snapshot(&sim), expected);
     }

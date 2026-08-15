@@ -1,6 +1,14 @@
 # plan.md — Particle-centric snapshot transform (remove `max_firings`)
 
-Status: **PLANNED** (not implemented — this document is the spec to implement against).
+Status: **IMPLEMENTED** — `max_firings` is removed end to end (schema, validation,
+`Display`, generator draws, every config, docs), `transform()` is the particle-centric
+snapshot pass (centers in id order, first match wins, products inert until next tick,
+exhaustive), the golden and per-seed byte-identity tests were re-captured, and the full
+suite is green in debug + release with a clean `cargo clippy --all-targets` and wasm build.
+The only remaining mentions of `max_firings` in the tree are the intentional ones: the
+`max_firings_key_is_rejected` parse test, the golden provenance comment, and the doc lines
+that document the removal (a TOML that still sets the key is rejected by
+`deny_unknown_fields`).
 
 ## 0. Why
 

@@ -164,7 +164,6 @@ attraction = 0.29755878
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 4
 
 [[particles-transformations.ingredients]]
 particle = "#ef1ca0"
@@ -181,7 +180,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 1
 
 [[particles-transformations.ingredients]]
 particle = "#3e4edd"
@@ -198,7 +196,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 4
 
 [[particles-transformations.ingredients]]
 particle = "#1d88df"
@@ -215,7 +212,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 5
 
 [[particles-transformations.ingredients]]
 particle = "#0c90e9"
@@ -232,7 +228,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 7
 
 [[particles-transformations.ingredients]]
 particle = "#cdd54f"
@@ -249,7 +244,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 3
 
 [[particles-transformations.ingredients]]
 particle = "#aa5aed"
@@ -266,7 +260,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 4
 
 [[particles-transformations.ingredients]]
 particle = "#febb87"
@@ -283,7 +276,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 5.091445
 blast_radius = 23.660604
-max_firings = 5
 
 [[particles-transformations.ingredients]]
 particle = "#5eb25b"
@@ -301,7 +293,6 @@ quantity = 1
 products = []
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 6
 
 [[particles-transformations.ingredients]]
 particle = "#cf5116"
@@ -314,7 +305,6 @@ quantity = 1
 [[particles-transformations]]
 release_speed = 0.0
 blast_radius = 0.0
-max_firings = 8
 
 [[particles-transformations.ingredients]]
 particle = "#74bb81"
@@ -333,7 +323,6 @@ products = []
 release_speed = 0.0
 blast_radius = 0.0
 radius = 62.48069
-max_firings = 5
 
 [[particles-transformations.ingredients]]
 particle = "#74bb81"
@@ -344,7 +333,6 @@ products = []
 release_speed = 0.0
 blast_radius = 0.0
 radius = 49.187622
-max_firings = 2
 
 [[particles-transformations.ingredients]]
 particle = "#ef1ca0"
@@ -354,7 +342,6 @@ quantity = 5
 release_speed = 7.1067924
 blast_radius = 0.0
 radius = 41.055355
-max_firings = 5
 
 [[particles-transformations.ingredients]]
 particle = "#5eb25b"
@@ -372,7 +359,6 @@ quantity = 2
 release_speed = 6.2808065
 blast_radius = 0.0
 radius = 85.085815
-max_firings = 8
 
 [[particles-transformations.ingredients]]
 particle = "#ef1ca0"
@@ -395,7 +381,6 @@ products = []
 release_speed = 0.0
 blast_radius = 0.0
 radius = 78.59483
-max_firings = 8
 
 [[particles-transformations.ingredients]]
 particle = "#febb87"
@@ -406,7 +391,6 @@ products = []
 release_speed = 0.0
 blast_radius = 0.0
 radius = 37.94181
-max_firings = 5
 
 [[particles-transformations.ingredients]]
 particle = "#cf5116"
@@ -420,7 +404,6 @@ quantity = 1
 release_speed = 2.7689524
 blast_radius = 0.0
 radius = 89.783295
-max_firings = 1
 
 [[particles-transformations.ingredients]]
 particle = "#febb87"
@@ -438,7 +421,6 @@ quantity = 6
 release_speed = 0.0
 blast_radius = 0.0
 radius = 50.18599
-max_firings = 3
 
 [[particles-transformations.ingredients]]
 particle = "#aa5aed"
@@ -453,7 +435,6 @@ products = []
 release_speed = 0.0
 blast_radius = 0.0
 radius = 89.757034
-max_firings = 6
 
 [[particles-transformations.ingredients]]
 particle = "#aa5aed"
@@ -467,7 +448,6 @@ quantity = 1
 release_speed = 6.010686
 blast_radius = 0.0
 radius = 51.191216
-max_firings = 2
 
 [[particles-transformations.ingredients]]
 particle = "#aa5aed"

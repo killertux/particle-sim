@@ -5,8 +5,9 @@
 #   greens:   nutrients mature up a plant chain  bright → teal → pale → deep;
 #   magentas: animals eat the ripe fruit and reproduce  magenta → pink → purple;
 #   death:    uneaten fruit rots (empty products), the mass sink.
-# `max_firings` lets each reaction fire up to N times per tick (rate tracks
-# abundance); `friction` is the entropy sink that dissipates the released energy.
+# The transform step is particle-centric and **exhaustive** (every particle
+# that can seed a rule fires it once per tick; chains advance one hop per
+# tick); `friction` is the entropy sink that dissipates the released energy.
 
 x_size = 1024
 y_size = 1024
@@ -69,17 +70,14 @@ rate = 2.0
 [[particles-transformations]]
 ingredients = [{ particle = "#8CD925", quantity = 1 }]
 products = [{ particle = "#61B778", quantity = 1 }]
-max_firings = 2        # matches the source rate (keeps a mix of green stages)
 
 [[particles-transformations]]
 ingredients = [{ particle = "#61B778", quantity = 1 }]
 products = [{ particle = "#AFDE76", quantity = 1 }]
-max_firings = 2
 
 [[particles-transformations]]
 ingredients = [{ particle = "#AFDE76", quantity = 1 }]
 products = [{ particle = "#209E20", quantity = 1 }]
-max_firings = 2
 
 # --- Animal tier: eat, grow, reproduce. ------------------------------------
 #
@@ -91,7 +89,6 @@ max_firings = 2
 ingredients = [{ particle = "#9D1997", quantity = 2 }]
 products = [{ particle = "#DC7394", quantity = 1 }]
 radius = 80.0
-max_firings = 10
 
 [[particles-transformations]]
 # eat: pink consumes ripe fruit → purple, releasing heat as a local blast.
@@ -103,22 +100,19 @@ products = [{ particle = "#AE10AF", quantity = 1 }]
 release_speed = 4.0    # blast kick speed (product + nearest neighbor, equal-opposite)
 blast_radius = 60.0    # blast reach (defaults to 0.0 = no blast; set to max_radius here)
 radius = 80.0
-max_firings = 10
 
 [[particles-transformations]]
 # decay: 2 purple → 4 magenta flying apart (mass → movement).
 ingredients = [{ particle = "#AE10AF", quantity = 2 }]
 products = [{ particle = "#9D1997", quantity = 4 }]
 release_speed = 6.0    # recoil: first two products get ±6.0 along a random axis
-radius = 80.0          # 2-ingredient clique, like synthesis/eat, so its rate matches
-max_firings = 10
+radius = 80.0          # 2-ingredient clique, like synthesis/eat
 
 # --- Death: uneaten ripe fruit rots (empty products = the mass sink). -------
 
 [[particles-transformations]]
 ingredients = [{ particle = "#209E20", quantity = 1 }]
 products = []
-max_firings = 1        # remove exactly one ripe fruit per tick
 
 [[particles-attraction]]
 particle_a = "#8CD925"
