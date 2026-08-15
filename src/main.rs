@@ -1,20 +1,23 @@
 //! Particle Sim — CLI entry point.
 //!
-//! Parses the CLI (`run` / `play`) and dispatches to the appropriate front-end:
-//! `run` either writes a `PTS1` recording (`--headless <file>`) or opens the
-//! macroquad window, and `play` reads a recording and replays it. All
-//! simulation logic lives in the library crate (see ARCHITECTURE.md).
+//! Parses the CLI (`run` / `play` / `gen`) and dispatches to the appropriate
+//! front-end: `run` either writes a `PTS1` recording (`--headless <file>`) or
+//! opens the macroquad window, `play` reads a recording and replays it, and
+//! `gen` interactively generates a random-but-valid config with guaranteed
+//! reachable/extinguishable chemistry. All simulation logic lives in the
+//! library crate (see ARCHITECTURE.md).
 
 mod render;
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
 use particle_sim::config::Config;
+use particle_sim::generate::{self, GenOptions};
 use particle_sim::recording::Recording;
 use particle_sim::sim::Sim;
 
@@ -55,6 +58,29 @@ enum Command {
         /// Path to a recording file
         file: PathBuf,
     },
+
+    /// Generate a random-but-valid config with guaranteed chemistry
+    Gen {
+        /// Number of particle colors (>= 2)
+        #[arg(long)]
+        colors: Option<usize>,
+
+        /// Number of source colors (1..=colors)
+        #[arg(long)]
+        sources: Option<usize>,
+
+        /// Number of extra random reactions (>= 0)
+        #[arg(long)]
+        extra: Option<usize>,
+
+        /// Seed for the generator (random if omitted)
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Output file (default generated.toml; "-" prints to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -69,6 +95,13 @@ fn main() -> ExitCode {
             ticks,
         } => cmd_run(&config, seed, speed, headless.as_deref(), ticks),
         Command::Play { file } => cmd_play(&file),
+        Command::Gen {
+            colors,
+            sources,
+            extra,
+            seed,
+            out,
+        } => cmd_gen(colors, sources, extra, seed, out.as_deref()),
     };
 
     match result {
@@ -157,4 +190,108 @@ fn cmd_play(file: &std::path::Path) -> Result<(), String> {
 
     render::run_playback(rec);
     Ok(())
+}
+
+/// Handle `gen`: collect the four inputs (flags or interactive prompts),
+/// generate the config, self-verify it (inside `generate`), and write the file
+/// (or print it to stdout for `--out -`).
+fn cmd_gen(
+    colors: Option<usize>,
+    sources: Option<usize>,
+    extra: Option<usize>,
+    seed: Option<u64>,
+    out: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let colors = match colors {
+        Some(v) => v,
+        None => prompt_usize("How many colors?", 7, 2, Some(65536)),
+    };
+    let sources = match sources {
+        Some(v) => v,
+        None => prompt_usize("How many sources?", 1, 1, Some(colors)),
+    };
+    let extra = match extra {
+        Some(v) => v,
+        None => prompt_usize("How many extra reactions?", 6, 0, None),
+    };
+    let out = match out {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(prompt_string("Output file?", "generated.toml")),
+    };
+
+    let text = generate::generate(&GenOptions {
+        colors,
+        sources,
+        extra,
+        seed,
+    })
+    .map_err(|e| e.to_string())?;
+    // Count the reactions for the summary (re-parse is cheap and re-checks the
+    // file we are about to write).
+    let n_rules = Config::from_toml(&text)
+        .map_err(|e| format!("generated config failed validation: {e}"))?
+        .transformations
+        .len();
+
+    if out.as_os_str() == "-" {
+        print!("{text}");
+        // Summary to stderr so stdout stays clean, pipeable TOML.
+        eprintln!(
+            "{colors} colors, {sources} sources, {n_rules} reactions -> stdout (reachable ✓, extinguishable ✓)"
+        );
+    } else {
+        std::fs::write(&out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        println!(
+            "{colors} colors, {sources} sources, {n_rules} reactions -> wrote {} (reachable ✓, extinguishable ✓)",
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+/// Prompt for an integer on stdin. Enter → `default`; EOF or a read error →
+/// `default` (never crashes); invalid input → re-prompt with the accepted range.
+fn prompt_usize(prompt: &str, default: usize, min: usize, max: Option<usize>) -> usize {
+    loop {
+        eprint!("{prompt} [{default}] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => return default, // EOF / error: fall back silently
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return default;
+                }
+                match trimmed.parse::<usize>() {
+                    Ok(v) if v >= min && max.is_none_or(|m| v <= m) => return v,
+                    _ => {
+                        let range = match max {
+                            Some(m) => format!("an integer in {min}..={m}"),
+                            None => format!("an integer >= {min}"),
+                        };
+                        eprintln!("invalid input: expected {range}, got {trimmed:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Prompt for a non-empty string on stdin. Enter → `default`; EOF → `default`.
+fn prompt_string(prompt: &str, default: &str) -> String {
+    eprint!("{prompt} [{default}] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => default.to_string(),
+        Ok(_) => {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                default.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
 }

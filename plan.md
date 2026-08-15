@@ -1,281 +1,195 @@
-# plan.md — Random config generator CLI (`gen`)
+# plan.md — Mobile source particles
 
-Status: **PLANNED** (implementation pending; another agent implements).
+Status: **DONE** — implemented and verified.
 
 ## 0. Why
 
-Hand-writing a `config.toml` with a working chemistry is fiddly, and — as the tuning
-effort showed — it's easy to write a metabolism that dead-ends (a color that can never be
-produced, or that can never be removed). This feature adds a `gen` CLI command that
-interactively asks a couple of questions and generates a random-but-valid config, with two
-**hard guarantees** baked into the generation algorithm:
+A `[[sources]]` entry used to be a *point* that emits: a fixed `(x, y)` with no body, no
+motion, and no interaction. The world's only guaranteed mass inflow was therefore bolted
+to a single spot of "eternal magic". This feature makes every source a **real, immortal
+particle** of its color:
 
-- **G1 — reachability:** every non-source color can be produced by some chain of
-  transformations starting from the source colors. (No color is "unreachable garbage".)
-- **G2 — extinction:** every color (including sources) can be removed by some chain of
-  transformations ending in an empty-product ("death") rule. (No color piles up forever
-  with no way out.)
+- it has a position and a velocity (`vx`/`vy`), and it moves under the exact same
+  forces, integration, wrapping, and collisions as every other particle;
+- it keeps emitting at `rate`, from wherever it currently is (a drifting source leaves a
+  trail);
+- it **cannot be deleted**: transformations never select it as an ingredient, so no rule
+  — including a death rule — can consume it.
 
-Balance/steady-state is explicitly **not** part of this feature's contract (that was the
-hard part we tuned by hand) — the generator guarantees the two *graph* properties above,
-which are what "the chemistry is well-formed" means.
-
----
+The two hard properties are *mobility* (it interacts) and *immortality* (the mass inflow
+guarantee survives the interaction).
 
 ## 1. Feature overview
 
-```sh
-cargo run -- gen                          # interactive
-cargo run -- gen --colors 8 --sources 2 --extra 6 --seed 42 --out world.toml
+```toml
+[[sources]]
+particle = "#8CD925"
+x = 512.0
+y = 512.0
+rate = 2.0
+vx = 1.5        # NEW: initial velocity, world units per tick
+vy = -0.5       # NEW: default 0.0
 ```
 
-- Prompts (stdin) for anything not given as a flag: **number of colors**, **number of
-  source colors**, **number of extra reactions**, **output filename**.
-- Everything else is generated randomly from sensible ranges.
-- The output is a complete, valid `.toml` that round-trips through `Config::from_toml`.
+- `vx`/`vy` are the velocity **vector** (speed = `√(vx²+vy²)`, direction = `atan2(vy,
+  vx)`). They are used instead of a `speed`+`direction` form because computing `cos`/`sin`
+  at config-resolve time would put non-bit-stable f32 trig into the resolved config and
+  break the cross-machine determinism guarantee.
+- Both default to `0.0` (the source starts at rest — forces still move it). Any finite
+  value is valid (validation: finite, like `x`/`y`).
+- A source with `rate = 0` is just a mobile, indestructible particle of that color (a
+  "wanderer" that can't be eaten).
 
----
+## 2. Design
 
-## 2. The two guarantees, formalized
+### 2.1 Sources are particles
 
-Let `Colors = {0..N}` and `Sources ⊆ Colors`. A rule is `ingredients → products`
-(`products` may be empty = death).
+`Sim::new` appends one `Particle { is_source: true, … }` per `[[sources]]` entry, **after**
+the `initial_counts` placement:
 
-**Derivability (G1).** `derivable(c)` iff `c ∈ Sources`, or there is a rule with
-`c ∈ products` and **all** of whose ingredients are derivable. (This is an AND-hypergraph
-reachability, not a plain BFS.)
+- position: `wrap_pos(x, y)` (so an out-of-grid config position still lands on the torus);
+- velocity: the config `vx`/`vy` verbatim — **no Rng draw**, so the placement/emission/
+  recoil draw order is unchanged for every config (with or without sources);
+- id: next in sequence (sources are id-ordered after the initial particles, and stay that
+  way — removals only shift indices, never reorder).
 
-**Extinguishability (G2).** `extinguishable(c)` iff there is a rule with `c ∈ ingredients`
-whose products are empty, **or** whose products are all extinguishable. (Mirror of G1,
-walked backward toward death rules.)
+`Sim` keeps `source_indices: Vec<usize>` parallel to `cfg.sources`, pointing at each
+source's live index (sources are never removed; a `transform` removal only decrements the
+source indices `> s`, preserving ascending order).
 
-Both are monotone under adding rules (extra rules can only *help*), which the algorithm
-exploits: build a minimal "backbone" that forces both properties, then add free-form
-random rules on top.
+### 2.2 Tick behavior
 
----
+- **emit** — step 1 of the tick: each source emits from `particles[source_indices[i]]`'s
+  *current* position (i.e. where the previous tick's integrate/wrap/collide left it),
+  then spawns at `floor(acc)` with the usual random velocity. Rate/accumulator semantics
+  are unchanged.
+- **forces / integrate / wrap / collide** — the source is in the particle array, so all
+  four steps treat it identically to any particle (no special cases in the hot loops; the
+  pair order and chunking are untouched).
+- **transform** — the greedy match skips `is_source` particles (`if p.is_source {
+  return None; }`). Products, recoil, and blast still apply to/against mortals; the blast
+  may *kick* a source (it's a particle — it interacts) but never select it for
+  consumption. `source_indices` is fixed up after each removal.
 
-## 3. The algorithm
+### 2.3 Recording / render
 
-### 3.1 Inputs
+`push_frame` snapshots `particles()` in id order — sources are recorded and drawn exactly
+like particles of their color (the counts overlay includes them). No format change.
 
-| question | flag | default | validation |
-|---|---|---|---|
-| number of colors | `--colors N` | 7 | `N >= 2` |
-| number of source colors | `--sources S` | 1 | `1 <= S <= N` |
-| extra reactions | `--extra K` | 6 | `K >= 0` |
-| output file | `--out FILE` | `generated.toml` | — |
-| seed | `--seed SEED` | OS entropy | any `u64` |
+## 3. Generator (`gen`)
 
-### 3.2 Colors
+`src/generate.rs` now gives each generated source a random drift velocity
+`vx, vy ∈ [-5, 5]`, so generated worlds aren't anchored. G1/G2 are graph properties of
+the transformations — unaffected by source mobility (a source of color *c* emits *c*,
+which the backbone still routes/deaths as before; the source itself is immortal, so
+extinction still holds for the *mortal* population).
 
-Generate `N` **distinct** 24-bit colors: repeatedly draw `r,g,b ∈ 0..=255` (via the seeded
-`ChaCha8Rng`), reject until the hex `#RRGGBB` is unique in the set.
-
-### 3.3 Sources
-
-Shuffle the colors; take the first `S` as sources. Each source gets a random position
-(`x,y ∈ [0,size)`) and a random `rate ∈ [0.5, 3.0]`.
-
-### 3.4 The backbone (this is the guarantee engine)
-
-Let `src = [s_0 .. s_{S-1}]` (first is the **root**) and `ns = [n_0 .. n_{M-1}]` (the
-`M = N - S` non-source colors, in random order).
-
-**Case `M == 0`** (every color is a source — reachability is trivially true): emit one
-death rule per source, `{s_j} → ∅`.
-
-**Case `M >= 1`:** emit the chain
+**Follow-up — no single-particle transformations.** Generated chemistry has no
+`1 → …` rules: every transformation consumes **2..=5 ingredient particles** (same color
+allowed, e.g. `2× red`; smaller more probable via `pick_small`'s linear-decay weights)
+and produces **0 (death, ~1/4 of extras) or 1..=10 particles** (smaller more probable).
+The backbone was redesigned to honor this while keeping G1/G2 exact, by using the root
+source as a universal catalyst (sources emit forever, so `s_0` particles are always
+available):
 
 ```
-{s_0} → {n_0}
-{n_0} → {n_1}
- ...
-{n_{M-2}} → {n_{M-1}}
-{n_{M-1}} → ∅            # death (the terminal sink)
-{s_j} → {n_0}            # for each non-root source j = 1..S-1
+{s_0, s_0}      -> {n_0}
+{n_i, s_0}      -> {n_{i+1}}        for i in 0..M-1
+{n_{M-1}, s_0}  -> ∅                (death)
+{s_j, s_0}      -> {n_0}            for each non-root source j
 ```
 
-**Proof sketch.**
-- *G1:* by induction, `n_i` is derivable for every `i` — `n_0` from `s_0`, and
-  `n_{i+1}` from `n_i`. So every non-source is derivable.
-- *G2:* `n_{M-1}` is extinguishable (`→ ∅`); by backward induction each `n_i` is
-  extinguishable (`→ n_{i+1}`); `s_0` and each `s_j` are extinguishable (`→ n_0`).
+G1: `n_0` derivable from two root particles; `n_{i+1}` from `n_i` + the always-derivable
+root source. G2: `n_{M-1}` and `s_0` extinguishable via the death rule; by backward
+induction every `n_i` and every source is extinguishable (each is an ingredient of a rule
+whose products are extinguishable). Extras split their totals with `split_particles`
+(total 2..=5 / 0-or-1..=10 into a skewed-random number of distinct-color entries, each
+quantity ≥ 1). The contract is enforced by `no_single_particle_rules` inside `generate`
+and pinned by the grid + statistical tests.
 
-Every backbone rule is **1 ingredient → 1 product** (or `1 → ∅`), quantity `1`, no
-co-ingredients, so the invariant is exact and trivially auditable. `max_firings` is random
-`∈ [1, 10]` (rate flavor only — it does not affect the guarantee). Backbone rules may
-optionally get a **blast** (`release_speed`, `blast_radius`) since they are single-product
-(recoil needs ≥2 products, so it is left to the extras).
+## 4. Determinism
 
-### 3.5 Extra reactions (richness, guarantees preserved)
-
-Emit `K` random rules. For each: pick a random arity — e.g. `1→1`, `2→1`, `1→2`,
-`2→2`, `1→∅`, `2→∅` — with random **existing** colors and random quantities
-`∈ [1, 3]`. Randomize `radius ∈ [min_radius, 2·max_radius]`, `max_firings ∈ [1, 10]`, and
-(with some probability) `release_speed ∈ [0, 8]` / `blast_radius ∈ [0, 1.5·max_radius]`.
-
-Because G1/G2 are monotone, these can never break the backbone's guarantees; they only add
-more production and death paths.
-
-### 3.6 Attraction matrix
-
-For each unordered pair `{i, j}` (including `i == j`), with probability ~`0.4`, emit a
-`[[particles-attraction]]` with a random `attraction ∈ [-1.0, 1.0]`. Emitting each pair at
-most once keeps the "first rule wins" symmetry semantics unambiguous.
-
-### 3.7 World / physics parameters
-
-Random within sensible ranges (defaults shown are the existing `config.rs` defaults):
-
-| key | range |
-|---|---|
-| `x_size`, `y_size` | `512..=2048` (random) |
-| `dt` | `0.05..=0.15` |
-| `particle_radius` | `1.0..=4.0` |
-| `min_radius` | `10.0..=30.0` |
-| `max_radius` | `min_radius + 20 ..= min_radius + 80` (strictly `> min_radius`) |
-| `repel` | `0.5..=1.5` |
-| `friction` | `0.0..=0.5` |
-| `initial_speed` | `0.0..=15.0` |
-| `force_scale` | `0.5..=2.0` |
-| `workers` | `8` (fixed) |
-| per-color `count` | `300..=3000` |
-
-### 3.8 Serialize and self-verify
-
-1. Assemble a `RawConfig` (see §5) from all the above.
-2. `toml::to_string(&raw)` → the config text.
-3. **Self-verify:** parse it back with `Config::from_toml`, then run the two fixpoint
-   checks (§6). If either fails (a bug in the generator), return an internal error rather
-   than writing a broken file.
-4. Write the file (or print to stdout if `--out -`).
-
----
-
-## 4. CLI design
-
-`main.rs` gains a `gen` subcommand (clap derive), alongside `run`/`play`. Behavior:
-
-- `#[arg(long)] colors: Option<usize>`, `sources`, `extra`, `seed`, `out`.
-- For any missing value, prompt on stdin (`How many colors? [7] `), accept Enter for the
-  default, re-prompt on invalid input (e.g. `sources > colors`).
-- Print a one-line summary before/after writing: `N colors, S sources, R reactions →
-  wrote FILE.toml (reachable ✓, extinguishable ✓)`.
-
-No window is opened; `gen` never touches `render` or the sim runtime.
-
----
+- Sources draw **no** Rng (velocity is config, not sampled) → the Rng draw order is
+  byte-identical to before for every config.
+- For configs **without** sources: zero new particles, zero new pairs → bit-identical
+  output (all source-free tests and workloads unchanged).
+- For configs **with** sources: one more particle per source + it participates in forces/
+  collisions → every trajectory shifts. This is a deliberate one-time output change:
+  the `workers_1_is_bit_identical_to_prerefactor` golden (whose config has one source)
+  was **re-captured** from the post-feature tree and its provenance comment updated.
 
 ## 5. Code changes
 
-1. **`src/config.rs`** — add `#[derive(Serialize)]` to the private `RawConfig`,
-   `RawParticle`, `RawSource`, `RawTransformation`, `RawIngredient`, `RawAttraction`, and
-   add a `Serialize` impl for `Color` that writes its `#RRGGBB` hex string (mirroring its
-   existing `Deserialize`). The existing `#[serde(rename = "particles-transformations")]`
-   attributes apply to serialization too, so the keys come out right. (Defaults will be
-   emitted explicitly — verbose but valid.)
-2. **`src/generate.rs`** (new, library module) — the generator:
-   - `pub struct GenOptions { colors, sources, extra, seed: Option<u64> }`.
-   - `pub fn generate(opts: &GenOptions) -> Result<String, GenerateError>` — builds the
-     `RawConfig`, serializes, self-verifies, returns the TOML string.
-   - `fn all_reachable(...)`, `fn all_extinguishable(...)` (§6) as `pub(crate)` for tests.
-   - Uses `rand_chacha::ChaCha8Rng` seeded from `opts.seed` or `rand::random::<u64>()`
-     (the generator's RNG is **not** the sim's determinism RNG — it only shapes the config
-     text, which is then deterministic when run).
-3. **`src/lib.rs`** — `pub mod generate;`.
-4. **`src/main.rs`** — the `gen` subcommand: parse flags, prompt for missing inputs, call
-   `generate`, write the file.
+| File | Change |
+|---|---|
+| `src/config.rs` | `RawSource` + `Source` gain `vx`/`vy` (`#[serde(default)]` → `0.0`); resolve validates them finite; `Display` shows ` v (vx, vy)` when non-zero. |
+| `src/sim.rs` | `Particle.is_source: bool`; `Sim.source_indices`; `Sim::new` appends source particles (wrapped, config velocity, no Rng); `emit` spawns from the source's live position; `transform` skips sources in selection + fixes up `source_indices`; product spawns `is_source: false`. |
+| `src/generate.rs` | Sources get random `vx`/`vy ∈ [-5, 5]`; backbone rewritten to ≥ 2-ingredient catalyst rules; extras use `pick_small` + `split_particles` (2..=5 in, 0-or-1..=10 out); `no_single_particle_rules` self-check in `generate`. |
+| docs | README (`[[sources]]` schema + semantics; generator shape rule), AGENTS.md (gotchas + validation), ARCHITECTURE.md (§3 struct, §5 emit, two decision-log rows), plan.md. |
 
----
+## 6. Tests
 
-## 6. Verification algorithms (precise)
+- `source_becomes_a_particle_with_config_velocity` — placement, color, velocity, id, flag.
+- `multiple_sources_each_get_an_immortal_particle` — one particle per source, indices.
+- `source_particle_is_pushed_by_forces` — the source accelerates under attraction.
+- `source_moves_with_config_velocity_and_emits_from_where_it_is` — `dt=1, vx=10` → source
+  moves +10/tick and each tick's emission spawns at the source's then-position.
+- `transform_never_consumes_sources` — a `max_firings = 10` death rule with only two
+  mortal reds next to the red source: the rule exhausts the mortals and *would* eat the
+  source on firing #3 without the skip; the source must survive.
+- `source_velocities_are_not_part_of_the_rng_stream` — a config with a source has the same
+  initial-placement draws as the same config without it.
+- `emission_*` tests updated for the +1 source particle; `workers_1_is_bit_identical_to_
+  prerefactor` golden re-captured; config.rs `source_velocity_defaults_and_parses` +
+  round-trip/serialization of `vx`/`vy` + non-finite rejection.
+- Generator follow-up: `no_single_particle_transformations_across_grid` (every rule on the
+  (N, S) grid consumes ≥ 2 particles), `smaller_counts_are_more_probable` (deterministic
+  statistical check: 2-in ≫ 5-in, 1-out ≫ 10-out), `pick_small_prefers_small_values`,
+  and the strengthened `single_source_minimal_world_is_a_chain` /
+  `all_sources_edge_case_is_death_only` (2-ingredient catalyst shapes).
 
-```text
-all_reachable(colors, sources, rules):
-    derivable = set(sources)
-    loop:
-        changed = false
-        for rule in rules:
-            if rule.products is empty: continue            # death rule
-            if all(ing.color in derivable for ing in rule.ingredients):
-                for prod in rule.products:
-                    if prod.color not in derivable:
-                        derivable.add(prod.color); changed = true
-        if not changed: break
-    return derivable == colors
+## 7. Verification
 
-all_extinguishable(colors, rules):
-    extinguishable = {}
-    loop:
-        changed = false
-        for rule in rules:
-            ok = (rule.products is empty) or
-                 all(prod.color in extinguishable for prod in rule.products)
-            if ok:
-                for ing in rule.ingredients:
-                    if ing.color not in extinguishable:
-                        extinguishable.add(ing.color); changed = true
-        if not changed: break
-    return extinguishable == colors
-```
+- `cargo fmt --check`, `cargo clippy --all-targets` → clean; full suite green in debug and
+  release (146 lib + 18 bin tests); wasm lib builds.
+- `gen` output includes source `vx`/`vy`; `config.toml` runs headless end-to-end.
+- **Census (config.toml, seed 42, 6000 ticks, release):** the source color `#8cd925`
+  stays at **1001 (1000 initial + 1 immortal source) for every frame** — emissions are
+  fully consumed by the chemistry while the source itself persists; zero non-finite
+  positions across all 6000 frames (~43M particles):
 
-Both run in `O(iterations · rules · max_arity)`, `iterations <= N`, so they're cheap for
-any realistic `N`. They are the *acceptance test* for the generator, run inside `generate`
-(§3.8) and as unit tests.
+| tick | total | `#8cd925` | `#61b778` | `#209e20` | `#afde76` | `#ae10af` | `#9d1997` | `#dc7394` |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 7001 | 1001 | 1000 | 1000 | 1000 | 1000 | 1000 | 1000 |
+| 2000 | 7150 | 1001 | 1000 | 1469 | 1000 | 449 | 360 | 1871 |
+| 4000 | 8974 | 1001 | 1000 | 3389 | 1000 | 201 | 168 | 2215 |
+| 6000 | 10134 | 1001 | 1000 | 4494 | 1000 | 178 | 278 | 2183 |
 
----
+(+3133 net growth over 6000 ticks; the pre-feature census was +406 — the drifting source
+visibly changes the open-world dynamics, which is the point of the feature.)
 
-## 7. Tests
+## 8. Acceptance criteria
 
-**`src/generate.rs` unit tests:**
-- *Guarantee property (the important one):* for a grid of `(N, S)` — e.g. every
-  `N ∈ 2..=10`, every `S ∈ 1..=N`, several seeds — generate and assert
-  `all_reachable` and `all_extinguishable` both hold.
-- *Round-trip:* the returned string parses via `Config::from_toml` for many seeds.
-- *Determinism:* same `--seed` → byte-identical TOML; different seeds differ.
-- *Edge cases:* `S == N` (all sources → death rules only); `S == 1`; `N == 2`.
-- *Distinctness:* generated colors are all distinct.
+- `vx`/`vy` parse, default to `0.0`, and serialize round-trip.
+- A source is a particle: it has an id, a color, a velocity, and it moves under forces.
+- No transformation can consume or delete a source (unit-tested; census confirms the
+  source color never drops below initial + 1 over 6000 ticks).
+- Source-free configs are bit-identical (no golden change); the source-using golden is
+  re-captured and passing in debug and release.
+- `gen --colors` is capped at 65536 (the recording palette limit) — rejected up front
+  instead of generating a file that fails `Config::resolve` (or never terminating the
+  distinct-color draw past 0xFFFFFF).
+- `gen --out -` writes **pure TOML to stdout** (the summary line goes to stderr), so the
+  output pipes straight into a file.
+- Full test suite green (148 lib + 18 bin, debug and release); docs updated.
 
-**`config.rs`:** a test that a hand-built `RawConfig` serializes and re-parses identically
-(round-trip of the new `Serialize` derives), and that `Color` serializes as `#RRGGBB`.
+## Review
 
-**No sim/golden changes** — the generator doesn't touch the simulation or existing
-configs; `perf.toml`/`collide.toml`/`emit_transform.toml`/`config.toml` are untouched.
-
----
-
-## 8. Docs to update
-
-- **README.md** — a "Generating random configs" section: the `gen` command, the questions,
-  the two guarantees (reachability + extinction), and the note that balance is *not*
-  guaranteed.
-- **AGENTS.md** — repo map entry for `src/generate.rs`; a gotcha that the generator's RNG
-  is config-generation-only (not part of the sim determinism tuple), and that it guarantees
-  G1/G2 via a backbone chain + monotone extras.
-- **ARCHITECTURE.md** — decision log row for the generator (backbone-chain construction +
-  fixpoint verification; why balance is out of scope).
-
----
-
-## 9. Acceptance criteria
-
-- `cargo run -- gen --colors 8 --sources 2 --seed 1 --out /tmp/g.toml` writes a file that
-  `Config::from_toml` accepts.
-- For the generated file: every non-source color is derivable from a source, and every
-  color is extinguishable (checked by the generator itself and by the unit tests).
-- `cargo run -- gen` (interactive, Enter for defaults) works without crashing on EOF.
-- Full test suite stays green (no sim/golden changes).
-
----
-
-## 10. Risks / non-goals
-
-- **Balance is not guaranteed** (and not attempted): a random config may drift/oscillate
-  like our hand-tuned ones did. Out of scope; the user tunes afterward (the two guarantees
-  only ensure the chemistry is *well-formed*, not *stable*).
-- **`Serialize` on `RawConfig` emits defaults verbatim** (verbose TOML) — acceptable; a
-  later polish pass could add `skip_serializing_if` to omit defaults.
-- **Non-goals:** a "nice" TOML pretty-printer with hand-written comments; config *editing*
-  or validation of arbitrary user TOML; any change to the sim physics or the existing
-  configs.
+A review sub-agent audited both features (mobile sources + no-single-particle generator)
+adversarially and approved with nits; all three findings were fixed:
+1. `gen --out -` corrupted piped output with the trailing summary line → summary now goes
+   to stderr.
+2. `--colors` was unbounded (infinite loop past 0xFFFFFF, slow-then-clean error past
+   65536) → capped at 65536 in `generate` and the prompt.
+3. Missing unit tests → added `source_indices_fixup_with_multiple_sources_after_removals`
+   and `blast_can_kick_a_source_but_not_consume_it`.

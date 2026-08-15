@@ -36,12 +36,13 @@ python3 -m http.server   # open index.html
 
 | Path | Responsibility |
 |---|---|
-| `src/lib.rs` | Re-exports `config`, `recording`, `rng`, `sim`. |
-| `src/config.rs` | TOML → validated `Config` (serde + toml). Private `Raw*` serde structs → `Config::resolve`. |
+| `src/lib.rs` | Re-exports `config`, `generate`, `recording`, `rng`, `sim`. |
+| `src/config.rs` | TOML → validated `Config` (serde + toml). `pub(crate)` `Raw*` serde structs (also `Serialize`d) → `Config::resolve`. |
+| `src/generate.rs` | Random config generator (`gen`): seeded backbone-chain construction + fixpoint self-verify guaranteeing reachability (G1) / extinction (G2). |
 | `src/sim.rs` | `Sim` + `Particle`, the `tick()` pipeline, physics helpers, `SpatialHash` (two instances: force-sized + touch-sized). |
 | `src/recording.rs` | `PTS1` binary `Recording` write/read. |
 | `src/rng.rs` | `Rng(ChaCha8Rng)` seeded wrapper. |
-| `src/main.rs` | clap CLI (`run`/`play`) + dispatch. `mod render;`. |
+| `src/main.rs` | clap CLI (`run`/`play`/`gen`) + dispatch. `mod render;`. |
 | `src/render.rs` | macroquad window: `Camera`, drawing, `run_interactive`, `run_playback`. |
 | `examples/wasm_demo.rs` | wasm-bindgen exports over the core (`new_sim`, `tick`, `snapshot`, …). |
 | `examples/bench.rs` | Benchmark harness (`bench <ticks> <config.toml>...`), fixed seed 1. |
@@ -151,11 +152,12 @@ only).
   is widened to `f64`. `push_frame` snapshots `Sim::particles()` in id order.
 - **Config validation** (in `Config::resolve`, private): at least one `[[particles]]`;
   colors unique; attraction in `[-1,1]`; sources/attractions/transformations may only
-  reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`;
-  transformation `ingredients` non-empty with `quantity >= 1` per entry; `products` may be
-  **empty** ("death") but each existing entry has `quantity >= 1`; `release_speed` /
-  `blast_radius` finite `>= 0` (defaults `0.0`); `max_firings >= 1` (default `1`, `0`
-  rejected). Add new validation there plus a test, not in `main.rs`.
+  reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`; source
+  `x`/`y`/`vx`/`vy` finite (any velocity value is legal); transformation `ingredients`
+  non-empty with `quantity >= 1` per entry; `products` may be **empty** ("death") but each
+  existing entry has `quantity >= 1`; `release_speed` / `blast_radius` finite `>= 0`
+  (defaults `0.0`); `max_firings >= 1` (default `1`, `0` rejected). Add new validation
+  there plus a test, not in `main.rs`.
 - **Headless CLI invariant:** `--headless` requires `--ticks`. `--ticks` is ignored in
   interactive mode (it only means "how many ticks to simulate" for headless).
 - **The benchmark test is `#[ignore]`d** and self-contained (mirrors `perf.toml`), so it
@@ -229,6 +231,35 @@ only).
   Self-feeding rules (product color ⊆ ingredient colors, e.g. `1 A → 2 A`) grow the count
   by up to `max_firings` per tick — bounded and deterministic, but a foot-gun: keep
   `max_firings` modest (each firing is a full greedy match, O(k·n) worst case).
+- **Sources are mobile, immortal particles.** Each `[[sources]]` entry becomes one
+  `is_source` particle (id after the initial placement, `source_indices` tracks its live
+  index) placed at `(x, y)` with config velocity `vx`/`vy` — **no Rng draw** (velocity is
+  config, not sampled), so the placement/emission/recoil draw order is unchanged. It
+  participates in forces/integrate/wrap/collide like any particle and emits at `rate` from
+  its current position; `transform` never selects `is_source` particles (no rule can
+  consume/delete a source), and removals shift `source_indices` (`> s` decremented) — keep
+  that fixup in sync if you touch `transform`. Configs with sources changed output once
+  (golden re-captured); source-free configs are bit-identical. `vx`/`vy` are the velocity
+  vector — never add a `speed`+`direction` form that computes `cos`/`sin` at resolve time
+  (f32 trig isn't bit-stable across platforms).
+- **The generator's RNG is config-generation-only.** `src/generate.rs` seeds its own
+  `ChaCha8Rng` from the `gen --seed` (or OS entropy) and uses it only to *shape the config
+  text*; it is **not** part of the sim determinism tuple — a generated config runs as
+  deterministically as a hand-written one. G1/G2 come from a minimal backbone chain (root
+  source → every non-source in order → terminal death rule, plus each other source → chain
+  head) and the monotone extras on top; `generate` serializes, re-parses through
+  `Config::from_toml`, and re-runs both fixpoint checks before returning, so a broken
+  config is an internal error, never a written file. The draw order in `build_raw` is
+  fixed and pinned by the per-seed byte-identity tests — don't reorder draws.
+- **No single-particle transformations in generated configs.** Every rule consumes
+  `2..=5` ingredient particles (same color allowed; smaller more probable via
+  `pick_small`'s linear decay) and produces `0` (death, ~1/4 of extras) or `1..=10`
+  particles. The backbone therefore uses the root source as a catalyst:
+  `{s_0, s_0} → {n_0}`, `{n_i, s_0} → {n_{i+1}}`, `{n_{M-1}, s_0} → ∅`,
+  `{s_j, s_0} → {n_0}` — G1 still holds (the catalyst is always derivable) and G2 still
+  holds (every color is an ingredient of a rule whose products are extinguishable). This
+  contract is checked by `no_single_particle_rules` inside `generate` and pinned by the
+  grid/statistical tests (`split_particles` produces the 2..=5 / 0-or-1..=10 totals).
 
 ## Testing
 
@@ -245,5 +276,7 @@ only).
   pipeline".
 - "How do I add a config option?" → `src/config.rs` (`Raw*` struct + `resolve` +
   `Display`), then consume it in `sim.rs`; update `README.md` schema and a test.
+- "How do I change the random config generator?" → `src/generate.rs` (draw order +
+  `build_raw`), then the `gen` subcommand prompts in `main.rs`.
 - "How do I change rendering/controls?" → `src/render.rs` only.
 - "How do I change the recording?" → `src/recording.rs` (+ bump `VERSION`).

@@ -20,6 +20,7 @@ binary makes all of them; only the config changes.
 - **Transformations.** When the right particles touch (for example *one* blue and *two*
   cyan), they are consumed and turn into a new color — a tiny chemistry.
 - **Sources.** A point on the grid that continuously emits particles of a given color.
+  Each source is itself a live, indestructible particle that drifts under the physics.
 - **Deterministic.** Every run is reproducible from a seed: same config + same seed →
   byte-identical result, every time.
 - **Live or headless.** Run it in a window with pan/zoom and speed controls, or headless
@@ -103,8 +104,18 @@ TOML scoping would otherwise attach them to that table.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `particle` | string | *(required)* | Color emitted (must be defined above). |
-| `x`, `y` | float | *(required)* | Emission position. |
+| `x`, `y` | float | *(required)* | Initial position. |
 | `rate` | float | *(required)* | Particles emitted per tick (fractional rates accumulate). |
+| `vx`, `vy` | float | `0.0` | Initial velocity (world units per tick), i.e. the source's speed + direction as a vector. |
+
+A source is a **real particle** of its color: it sits at `(x, y)`, moves with velocity
+`(vx, vy)`, and is pushed around by the same forces, collisions, and blasts as everything
+else (it wraps around the torus too). It keeps emitting at `rate` from wherever it
+currently is, so a drifting source leaves a trail. It is also **immortal**: transformations
+never select it as an ingredient, so no rule — including a death rule — can consume or
+delete it. `vx`/`vy` are the velocity vector directly (speed = `√(vx²+vy²)`, direction =
+`atan2(vy, vx)`); they're used instead of a speed + angle so no floating-point trig enters
+the resolved config, keeping the cross-machine determinism guarantee intact.
 
 ### `[[particles-attraction]]` — the forces
 
@@ -237,6 +248,53 @@ products = [
 
 ---
 
+## Generating random configs
+
+Hand-writing a config with a working chemistry is fiddly — it's easy to end up with a
+color that can never be produced, or one that piles up forever with no way out. The `gen`
+command generates a complete, valid config with a working chemistry:
+
+```sh
+cargo run -- gen                          # interactive: asks a few questions
+cargo run -- gen --colors 8 --sources 2 --extra 6 --seed 42 --out world.toml
+cargo run -- gen --colors 6 --seed 1 --out - > world.toml   # pure TOML on stdout
+```
+
+`--colors` is capped at 65536 (the recording palette limit); `--out -` writes the TOML to
+stdout and prints the summary line to stderr, so it pipes cleanly into a file.
+
+It asks for the number of **colors**, **sources**, **extra reactions**, and the **output
+file** (Enter accepts the default, invalid input re-prompts, EOF falls back to defaults;
+every other knob is randomized from sensible ranges). The output is a complete, valid
+`.toml` that round-trips through the config pipeline. Two properties are guaranteed by
+construction:
+
+- **Reachability** — every non-source color can be produced by some chain of reactions
+  starting from the source colors. (No color is "unreachable garbage".)
+- **Extinction** — every color, including sources, can be removed by some chain ending in
+  a death rule (empty `products`). (No color piles up forever with no way out.)
+
+The generator builds a minimal "backbone" chain — root source → every non-source in order
+→ a terminal death rule, plus each other source into the chain head — that forces both
+properties, then adds `--extra` random reactions on top (they can only add more
+production/death paths). Before returning, it **self-verifies**: the text is parsed back
+through the real config pipeline and both fixpoint checks are re-run, so a broken config
+is an internal error, never a written file. The generator's own seed only shapes the
+config text — the generated config runs as deterministically as a hand-written one.
+
+Generated chemistry also follows one **shape rule**: there are no single-particle
+transformations. Every reaction consumes **at least two particles** (same color or
+different — e.g. `2× red` or `red + blue`), with a total of **2–5 ingredient particles**
+per rule, and produces **1–10 particles** (or **0, a death rule**) — smaller counts are
+more probable. The backbone honors this too: its chain rules use the root source as a
+catalyst (`{n_i, root} → {n_{i+1}}`), which keeps both guarantees intact.
+
+> **Balance is *not* guaranteed.** A random config can drift or oscillate like the
+> hand-tuned ones did. The generator only ensures the chemistry is *well-formed* (both
+> graph properties), not *stable* — tune the result afterward like any config.
+
+---
+
 ## How the simulation works (the short version)
 
 The grid is a **torus**: particles that leave one edge reappear on the opposite edge. The
@@ -245,7 +303,8 @@ a portion of it.
 
 Each tick runs in a fixed order:
 
-1. **Emit** — sources spawn particles.
+1. **Emit** — sources (themselves immortal particles) spawn particles at their current
+   position.
 2. **Forces** — every particle sums the attraction/repulsion of nearby particles (using a
    spatial hash, never comparing all pairs) and updates its velocity. This step is split
    across `workers` threads, each accumulating into its own buffer, then folded in a fixed
@@ -399,8 +458,8 @@ and a built-in determinism check.
 
 | Path | What it is |
 |---|---|
-| `src/lib.rs` + `src/{config,sim,recording,rng}.rs` | The core library: config, physics, recording, PRNG. |
-| `src/main.rs` + `src/render.rs` | The CLI and the `macroquad` window/playback. |
+| `src/lib.rs` + `src/{config,sim,recording,rng,generate}.rs` | The core library: config, physics, recording, PRNG, random-config generator. |
+| `src/main.rs` + `src/render.rs` | The CLI (`run`/`play`/`gen`) and the `macroquad` window/playback. |
 | `examples/wasm_demo.rs` + `index.html` | The browser demo. |
 | `examples/bench.rs` | Benchmark harness for the workload configs. |
 | `example.toml`, `perf.toml`, `collide.toml`, `emit_transform.toml` | Demo and benchmark configs. |

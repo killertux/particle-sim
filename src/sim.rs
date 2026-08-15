@@ -30,6 +30,12 @@ pub struct Particle {
     pub y: f32,
     pub vx: f32,
     pub vy: f32,
+    /// True for the immortal particles that back `[[sources]]` entries: they
+    /// participate in forces/integration/wrap/collide like any particle but
+    /// are **never** selected by transformations, so they can't be consumed or
+    /// deleted. Their velocity comes from the config (`vx`/`vy`), not from the
+    /// `initial_speed` placement draws.
+    pub is_source: bool,
 }
 
 /// The simulation world. Positions always satisfy `0 <= x < x_size`,
@@ -45,6 +51,12 @@ pub struct Sim {
     particles: Vec<Particle>,
     /// Emission accumulators, parallel to `cfg.sources`.
     source_acc: Vec<f32>,
+    /// Index into `self.particles` of the source particle backing each
+    /// `cfg.sources` entry (parallel, and kept ascending — sources are never
+    /// removed, and `transform` shifts only indices greater than a removed
+    /// index, preserving relative order). Used by `emit` to spawn from the
+    /// source's live position.
+    source_indices: Vec<usize>,
     /// Seeded PRNG, advanced by `Sim::new` (placement), `emit` (spawned
     /// particles' random velocity), and `transform` (recoil of exothermic
     /// multi-product rules). Not used anywhere else. It is only ever advanced
@@ -104,9 +116,29 @@ impl Sim {
                     y,
                     vx,
                     vy,
+                    is_source: false,
                 });
                 next_id += 1;
             }
+        }
+        // Each source becomes one immortal particle (of its color) at its
+        // config position with its config velocity. Position is wrapped so an
+        // out-of-grid config position still lands on the torus; the velocity
+        // is used verbatim — no Rng draw, so the placement draw sequence is
+        // unchanged for configs with or without sources.
+        let mut source_indices = Vec::with_capacity(cfg.sources.len());
+        for source in &cfg.sources {
+            source_indices.push(particles.len());
+            particles.push(Particle {
+                id: next_id,
+                color_index: source.color_index as u32,
+                x: wrap_pos(source.x, x_size),
+                y: wrap_pos(source.y, y_size),
+                vx: source.vx,
+                vy: source.vy,
+                is_source: true,
+            });
+            next_id += 1;
         }
         let source_acc = vec![0.0; cfg.sources.len()];
         let workers = cfg.workers as usize;
@@ -114,6 +146,7 @@ impl Sim {
             cfg,
             particles,
             source_acc,
+            source_indices,
             rng,
             tick: 0,
             next_id,
@@ -167,15 +200,26 @@ impl Sim {
     }
 
     /// Tick step 1 — emit: advance each source's accumulator and spawn
-    /// particles.
+    /// particles at the source particle's current position (sources are
+    /// mobile, so "current" is wherever the immortal source particle is).
     fn emit(&mut self) {
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
-        for (source, acc) in self.cfg.sources.iter().zip(self.source_acc.iter_mut()) {
+        for ((source, acc), &si) in self
+            .cfg
+            .sources
+            .iter()
+            .zip(self.source_acc.iter_mut())
+            .zip(self.source_indices.iter())
+        {
             *acc += source.rate;
             let emitted = acc.floor();
             if emitted > 0.0 {
                 *acc -= emitted;
+                let (sx, sy) = {
+                    let p = &self.particles[si];
+                    (p.x, p.y)
+                };
                 for _ in 0..emitted as u64 {
                     // Spawned particles get the same random velocity as the
                     // initial placement (deterministic: the seeded `rng` is
@@ -184,10 +228,11 @@ impl Sim {
                     self.particles.push(Particle {
                         id: self.next_id,
                         color_index: source.color_index as u32,
-                        x: wrap_pos(source.x, x_size),
-                        y: wrap_pos(source.y, y_size),
+                        x: wrap_pos(sx, x_size),
+                        y: wrap_pos(sy, y_size),
                         vx,
                         vy,
+                        is_source: false,
                     });
                     self.next_id += 1;
                 }
@@ -454,6 +499,13 @@ impl Sim {
                             if selected.contains(&i) {
                                 return None;
                             }
+                            // Sources are immortal: never selected as
+                            // ingredients, so no rule can consume or delete a
+                            // source particle (they still feel forces,
+                            // collisions, and blasts).
+                            if p.is_source {
+                                return None;
+                            }
                             if p.color_index != ingredient.color_index as u32 {
                                 return None;
                             }
@@ -511,10 +563,18 @@ impl Sim {
                 let n_products: f32 = rule.products.iter().map(|p| p.quantity as f32).sum();
 
                 // Remove consumed particles (descending so indices stay valid).
+                // Sources are never selected, so no removed index can equal a
+                // source index; each removal only shifts source indices that
+                // are greater than it (they stay ascending).
                 let mut descending = selected;
                 descending.sort_unstable_by(|a, b| b.cmp(a));
                 for s in descending {
                     self.particles.remove(s);
+                    for si in &mut self.source_indices {
+                        if *si > s {
+                            *si -= 1;
+                        }
+                    }
                 }
 
                 if n_products == 0.0 {
@@ -548,6 +608,7 @@ impl Sim {
                             y: cy,
                             vx: v_share_x,
                             vy: v_share_y,
+                            is_source: false,
                         });
                         self.next_id += 1;
                     }
@@ -1195,10 +1256,12 @@ mod tests {
         );
         let mut sim = Sim::new(cfg, 1);
         sim.tick();
-        assert_eq!(sim.particles.len(), 2);
+        // 1 immortal source particle + 2 emitted.
+        assert_eq!(sim.particles.len(), 3);
         assert!(sim.particles.iter().all(|p| p.color_index == 0));
+        assert_eq!(sim.particles.iter().filter(|p| p.is_source).count(), 1);
         sim.tick();
-        assert_eq!(sim.particles.len(), 4);
+        assert_eq!(sim.particles.len(), 5);
     }
 
     #[test]
@@ -1210,13 +1273,13 @@ mod tests {
         );
         let mut sim = Sim::new(cfg, 1);
         sim.tick();
-        assert_eq!(sim.particles.len(), 0); // accumulator 0.5, floor 0
+        assert_eq!(sim.particles.len(), 1); // just the source; acc 0.5, floor 0
         sim.tick();
-        assert_eq!(sim.particles.len(), 1); // accumulator 1.0 -> emit 1
+        assert_eq!(sim.particles.len(), 2); // acc 1.0 -> emit 1
         sim.tick();
-        assert_eq!(sim.particles.len(), 1); // accumulator 0.5 again
+        assert_eq!(sim.particles.len(), 2); // acc 0.5 again
         sim.tick();
-        assert_eq!(sim.particles.len(), 2);
+        assert_eq!(sim.particles.len(), 3);
     }
 
     // --- forces ------------------------------------------------------------
@@ -1429,7 +1492,9 @@ mod tests {
         let mut sim = Sim::new(cfg, 1);
         sim.emit(); // check immediately: a full tick would let collide zero the
         // coincident spawns' velocities (stop + separate)
-        assert_eq!(sim.particles.len(), 2);
+        // 1 immortal source (at rest) + 2 emitted.
+        assert_eq!(sim.particles.len(), 3);
+        assert_eq!(sim.particles.iter().filter(|p| p.is_source).count(), 1);
         let mut any_moving = false;
         for p in &sim.particles {
             let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
@@ -1447,6 +1512,211 @@ mod tests {
         let mut sim0 = Sim::new(cfg0, 1);
         sim0.emit();
         assert!(sim0.particles.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
+    }
+
+    // --- mobile sources (source particles) ---------------------------------
+
+    #[test]
+    fn source_becomes_a_particle_with_config_velocity() {
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#00ff00\"\nx = 50.0\ny = 60.0\nrate = 1.0\nvx = 3.5\nvy = -2.0\n",
+        );
+        let sim = Sim::new(cfg, 1);
+        assert_eq!(sim.particles.len(), 3);
+        // The source is an immortal particle placed after the initial ones:
+        // exact config position (wrapped) and exact config velocity.
+        let src = &sim.particles[2];
+        assert!(src.is_source);
+        assert_eq!(src.color_index, 1);
+        assert_eq!((src.x, src.y), (50.0, 60.0));
+        assert_eq!((src.vx, src.vy), (3.5, -2.0));
+        assert_eq!(sim.source_indices, vec![2]);
+        assert!(sim.particles[..2].iter().all(|p| !p.is_source));
+    }
+
+    #[test]
+    fn multiple_sources_each_get_an_immortal_particle() {
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 10.0\ny = 10.0\nrate = 1.0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 90.0\ny = 90.0\nrate = 2.0\n",
+        );
+        let sim = Sim::new(cfg, 1);
+        assert_eq!(sim.particles.len(), 3);
+        assert_eq!(sim.source_indices, vec![1, 2]);
+        assert!(sim.particles[1..].iter().all(|p| p.is_source));
+        assert_eq!(sim.particles[1].x, 10.0);
+        assert_eq!(sim.particles[2].x, 90.0);
+    }
+
+    #[test]
+    fn source_particle_is_pushed_by_forces() {
+        // A green source and a red mortal attract: the source accelerates
+        // toward the mortal like any other particle.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nfriction = 0.0\nrepel = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#00ff00\"\nx = 40.0\ny = 10.0\nrate = 0.0\n\n\
+             [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 1.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0; // red mortal at (10,10); source at (40,10)
+        sim.particles[0].y = 10.0;
+        sim.forces();
+        let src = sim.particles.iter().find(|p| p.is_source).unwrap();
+        let red = sim.particles.iter().find(|p| !p.is_source).unwrap();
+        assert!(src.vx < 0.0, "source pulled toward red: vx = {}", src.vx);
+        assert!(red.vx > 0.0, "red pulled toward source: vx = {}", red.vx);
+        assert_eq!(src.vy, 0.0);
+    }
+
+    #[test]
+    fn source_moves_with_config_velocity_and_emits_from_where_it_is() {
+        // dt = 1.0, vx = 10 -> the source moves +10 per tick; each tick's
+        // emission happens at the source's position at the start of that tick.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ndt = 1.0\nfriction = 0.0\nrepel = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\nvx = 10.0\nvy = 0.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.tick(); // emits at (50,50); source integrates to (60,50)
+        sim.tick(); // emits at (60,50); source integrates to (70,50)
+        let source = sim.particles.iter().find(|p| p.is_source).unwrap();
+        assert_eq!(source.x, 70.0);
+        let emitted: Vec<&Particle> = sim.particles.iter().filter(|p| !p.is_source).collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].x, 50.0); // spawned at the source's old position
+        assert_eq!(emitted[1].x, 60.0); // spawned at the source's moved position
+    }
+
+    #[test]
+    fn transform_never_consumes_sources() {
+        // A death rule with max_firings = 10 and only two mortal reds next to
+        // the red source: the rule exhausts the mortals and would consume the
+        // source on firing #3 if sources weren't excluded from selection. The
+        // source must survive.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 0.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 10\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        // Put everything on one line, mutually within the default radius (20):
+        // the source is index 2, after the two mortals.
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = 10.0 + i as f32 * 4.0;
+            p.y = 10.0;
+        }
+        sim.transform();
+        assert_eq!(sim.particles.len(), 1, "only the source should remain");
+        assert!(sim.particles[0].is_source);
+        assert_eq!(sim.source_indices, vec![0]);
+    }
+
+    #[test]
+    fn source_indices_fixup_with_multiple_sources_after_removals() {
+        // Two red sources with four red mortals before them; a max_firings =
+        // 10 death rule consumes every mortal, so both source indices shift
+        // down. (Sources are appended consecutively and nothing is ever
+        // inserted between them, so a removal can never land *between* two
+        // sources — the fixup decrements every source index greater than the
+        // removed index.)
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 4\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 10.0\ny = 10.0\nrate = 1.0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 90.0\ny = 90.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nmax_firings = 10\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        assert_eq!(sim.source_indices, vec![4, 5]);
+        // Mortals (indices 0..4) within the default radius (20) of each other;
+        // the sources stay at their config positions.
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            if !p.is_source {
+                p.x = 10.0 + i as f32 * 3.0;
+                p.y = 10.0;
+            }
+        }
+        sim.transform();
+        // All four mortals consumed (the red sources are skipped); both
+        // sources survive, now at the front.
+        assert_eq!(sim.particles.len(), 2);
+        assert!(sim.particles.iter().all(|p| p.is_source));
+        assert_eq!(sim.source_indices, vec![0, 1]);
+        // Emission still spawns from the sources' live positions.
+        sim.emit();
+        let emitted: Vec<&Particle> = sim.particles.iter().filter(|p| !p.is_source).collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].x, 10.0);
+        assert_eq!(emitted[1].x, 90.0);
+    }
+
+    #[test]
+    fn blast_can_kick_a_source_but_not_consume_it() {
+        // A single-product rule with release_speed: the blast pushes the
+        // product and its lowest-index neighbor within blast_radius apart. If
+        // that neighbor is a source, the source is kicked (it's a particle —
+        // it interacts) but survives, and source_indices stays consistent.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 1\n\n\
+             [[sources]]\nparticle = \"#00ff00\"\nx = 12.0\ny = 10.0\nrate = 0.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#ff0000\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nrelease_speed = 2.0\nblast_radius = 10.0\nradius = 5.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        // Red mortal at (10,10); green mortal far away at (70,10); the green
+        // source is index 2 at its config position (12,10).
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[1].x = 70.0;
+        sim.particles[1].y = 10.0;
+        assert_eq!(sim.source_indices, vec![2]);
+        sim.transform();
+        // The rule consumes the red mortal and spawns the product at its
+        // centroid (10,10); the blast kicks the lowest-index neighbor within
+        // 10 — the source at (12,10) (index 1 after the removal). The green
+        // mortal at (70,10) is out of reach.
+        assert_eq!(sim.particles.len(), 3);
+        let src = sim.particles.iter().find(|p| p.is_source).unwrap();
+        assert_eq!(src.id, 2, "the same immortal source survives");
+        let kick = (src.vx * src.vx + src.vy * src.vy).sqrt();
+        assert!(
+            kick > 0.0,
+            "the source must have been kicked, kick = {kick}"
+        );
+        assert_eq!(sim.source_indices, vec![1]);
+    }
+
+    #[test]
+    fn source_velocities_are_not_part_of_the_rng_stream() {
+        // Source placement draws no Rng: a config with sources has the same
+        // placement sequence as the identical config without the source (the
+        // initial particles are placed from the same stream).
+        let with_source = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 10.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 3\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 0.0\nvx = 2.0\nvy = -1.0\n",
+        );
+        let without_source = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 10.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 3\n",
+        );
+        let a = Sim::new(with_source, 42);
+        let b = Sim::new(without_source, 42);
+        // First three particles (the initial placement) must be identical.
+        for (pa, pb) in a.particles.iter().take(3).zip(b.particles.iter().take(3)) {
+            assert_eq!((pa.x, pa.y, pa.vx, pa.vy), (pb.x, pb.y, pb.vx, pb.vy));
+        }
     }
 
     // --- collision ---------------------------------------------------------
@@ -1596,6 +1866,7 @@ mod tests {
                 y: 10.0,
                 vx: 0.0,
                 vy: 0.0,
+                is_source: false,
             })
             .collect();
         let hash = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -1641,6 +1912,7 @@ mod tests {
                 y,
                 vx: 0.0,
                 vy: 0.0,
+                is_source: false,
             });
         }
         // Two seam-straddling particles in cells (2, 0) and (0, 0).
@@ -1651,6 +1923,7 @@ mod tests {
             y: 5.0,
             vx: 0.0,
             vy: 0.0,
+            is_source: false,
         });
         particles.push(Particle {
             id: 7,
@@ -1659,6 +1932,7 @@ mod tests {
             y: 5.0,
             vx: 0.0,
             vy: 0.0,
+            is_source: false,
         });
 
         let hash = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -1820,9 +2094,17 @@ mod tests {
         );
         let mut sim = Sim::new(cfg, 1);
         sim.emit();
-        assert_eq!(sim.particles.len(), 1);
-        assert_eq!(sim.particles[0].x, 0.0); // wrap(100) -> 0
-        assert_eq!(sim.particles[0].y, 95.0); // wrap(-5) -> 95
+        // The source particle itself is wrapped into the grid…
+        assert_eq!(sim.particles.len(), 2);
+        let source = &sim.particles[0];
+        assert!(source.is_source);
+        assert_eq!(source.x, 0.0); // wrap(100) -> 0
+        assert_eq!(source.y, 95.0); // wrap(-5) -> 95
+        // …and the emitted particle spawns at the source's (wrapped) position.
+        let emitted = &sim.particles[1];
+        assert!(!emitted.is_source);
+        assert_eq!(emitted.x, 0.0);
+        assert_eq!(emitted.y, 95.0);
     }
 
     #[test]
@@ -2393,6 +2675,7 @@ mod tests {
                 y: 10.0 + (i / 3) as f32 * 33.0,
                 vx: 0.0,
                 vy: 0.0,
+                is_source: false,
             })
             .collect();
         let fresh = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -2422,6 +2705,7 @@ mod tests {
                     y: 1.0 + (i as f32 / 5.0) * scale,
                     vx: 0.0,
                     vy: 0.0,
+                    is_source: false,
                 })
                 .collect()
         };
@@ -2572,7 +2856,13 @@ mod tests {
         // `Rng` draws were added. Golden re-captured from the post-exothermic
         // tree (release). A config with `workers = 1`
         // must reproduce it byte-for-byte — that special case IS the canonical
-        // serial decomposition (one chunk [0, n), one buffer).
+        // serial decomposition (one chunk [0, n), one buffer). The mobile
+        // sources feature (plan.md "Mobile source particles"): each source is
+        // now a real immortal particle, so this config gained one more particle
+        // (id 60, the source) and that particle participates in forces/collide
+        // — every trajectory shifted. Sources draw no Rng (velocity comes from
+        // the config), so the placement/emission/recoil draw order is
+        // unchanged; golden re-captured from the post-mobile-sources tree.
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -2584,81 +2874,82 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (10, 0, 2.7288888, 61.57825, -0.32925546, -0.14874831),
-            (11, 0, 96.396194, 5.437972, -0.3895508, 0.5018461),
-            (12, 0, 31.44139, 36.289665, -0.06568177, 0.09138292),
-            (13, 0, 57.729458, 99.61157, 0.293451, 0.12131841),
-            (14, 0, 28.776964, 22.698965, 0.0, 0.0),
-            (15, 0, 81.730095, 35.366566, -0.10854545, -0.064519204),
-            (16, 0, 44.759857, 43.83828, 0.0, 0.0),
-            (17, 0, 62.186466, 23.720617, 0.32017368, 0.34688354),
-            (18, 0, 66.50849, 2.72162, 0.24569465, 0.27527088),
-            (19, 0, 10.708405, 20.83679, -0.49242747, 0.078061044),
-            (20, 0, 93.42958, 26.996586, -0.13344266, -0.10210141),
-            (21, 0, 27.51396, 26.596912, -0.18150921, 0.24005887),
-            (22, 0, 49.65131, 30.864643, 0.408305, 0.23500118),
-            (23, 0, 21.607185, 22.232143, -0.43986464, 0.017926022),
-            (24, 0, 95.355446, 73.71342, -0.29895958, -0.09957507),
-            (25, 0, 22.206308, 26.652458, -0.44049144, 0.22207011),
-            (26, 0, 75.34125, 66.85862, -0.0926106, -0.21014331),
-            (27, 0, 26.076427, 71.042305, -0.3134094, -0.14390904),
-            (28, 0, 8.703798, 89.43532, -0.34186962, -0.21326156),
-            (29, 0, 36.186634, 66.89209, 0.25795314, -0.19891262),
-            (30, 1, 66.394516, 30.702063, -0.15386146, 0.29673624),
-            (31, 1, 54.60601, 96.21193, -0.32342732, -0.44952446),
-            (32, 1, 37.25641, 44.298573, -0.37419054, -0.24395879),
-            (33, 1, 81.76713, 39.694614, -0.16457364, 0.06260301),
-            (34, 1, 93.501114, 77.45065, -0.63950497, -0.11716235),
-            (35, 1, 12.20474, 73.440414, 0.7406604, -0.5274546),
-            (36, 1, 80.08672, 43.329296, -0.26189464, 0.015669744),
-            (37, 1, 49.166122, 10.142733, -0.14850667, 0.46606565),
-            (38, 1, 76.50383, 51.711536, -0.24865802, -0.17212519),
-            (39, 1, 47.181267, 71.20567, -0.020219136, -0.3961094),
-            (40, 1, 52.849678, 15.732388, -0.19075501, 0.32743332),
-            (41, 1, 6.6378655, 43.863293, 0.0, 0.0),
-            (42, 1, 64.55868, 39.354126, 0.095516056, -0.090499654),
-            (43, 1, 83.558205, 89.29021, -0.35296166, -0.46918166),
-            (44, 1, 63.244114, 79.18344, -0.12983315, -0.25474936),
-            (45, 1, 60.591915, 40.324356, 0.017049415, -0.1839623),
-            (46, 1, 9.704593, 41.29518, 0.0, 0.0),
-            (47, 1, 92.63618, 38.4462, -0.4761654, 0.051468782),
-            (48, 1, 26.03055, 19.79084, 0.0, 0.0),
-            (49, 1, 97.517166, 54.476097, -0.24413955, -0.23288564),
-            (50, 1, 88.41928, 38.73753, -0.31650412, 0.02256177),
-            (51, 1, 84.646255, 70.395294, -0.45548117, -0.5765232),
-            (52, 1, 83.39579, 65.98355, -0.3435444, -0.5358666),
-            (53, 1, 82.605255, 96.40251, -0.1442306, -0.26474085),
-            (54, 1, 95.48485, 50.86655, -0.46956903, -0.25024986),
-            (55, 1, 86.17599, 48.855503, -0.1856907, -0.17153804),
-            (56, 1, 30.423695, 43.610195, -0.18004718, -0.009758316),
-            (57, 1, 72.83659, 16.939957, -0.1662799, 0.53813696),
-            (58, 1, 86.61705, 57.898224, -0.25221393, -0.227662),
-            (59, 1, 18.942675, 86.35771, 0.7176011, -0.25921667),
-            (60, 0, 49.13379, 56.708508, 0.0, 0.0),
-            (61, 1, 66.715614, 7.347593, -0.38282615, 0.7414947),
-            (62, 0, 53.31753, 44.22001, 0.0, 0.0),
-            (63, 0, 43.27085, 51.558846, 0.0, 0.0),
-            (64, 1, 78.9748, 22.506464, -0.10432315, 0.5802307),
-            (65, 0, 56.74054, 52.51736, 0.0, 0.0),
-            (66, 1, 66.03756, 17.949375, -0.27136707, 0.6023245),
-            (67, 0, 46.95237, 45.3741, 0.0, 0.0),
-            (68, 0, 54.70887, 48.071987, 0.0, 0.0),
-            (69, 1, 36.885456, 51.55608, -0.50655866, 0.056005783),
-            (70, 0, 52.60006, 54.75022, 0.0, 0.0),
-            (71, 1, 82.048454, 3.7071786, -0.09065734, 0.592376),
-            (72, 0, 47.45393, 53.248173, 0.0, 0.0),
-            (73, 0, 45.375744, 49.638363, 0.0, 0.0),
-            (74, 1, 5.831279, 79.37063, 0.590992, -0.21976776),
-            (75, 0, 51.264404, 46.16608, 0.0, 0.0),
-            (76, 1, 53.682907, 22.264168, -0.13654827, 0.48183173),
-            (77, 0, 53.558147, 51.643963, 0.0, 0.0),
-            (78, 0, 49.23855, 53.18148, 0.0, 0.0),
-            (79, 1, 70.821175, 67.46721, -0.30166298, -0.34369767),
-            (80, 0, 47.11199, 50.37072, 0.0, 0.0),
-            (81, 1, 18.87461, 44.855515, 0.14768475, 0.014582664),
-            (82, 0, 51.98787, 46.718643, 0.0, 0.0),
-            (83, 0, 50.207596, 50.30063, 0.0, 0.0),
-            (84, 1, 12.913791, 60.473537, -0.33801746, -0.14546964),
+            (10, 0, 2.728935, 61.577995, -0.3286316, -0.14950529),
+            (11, 0, 96.39614, 5.437677, -0.389441, 0.50081885),
+            (12, 0, 31.445396, 36.29179, -0.050337136, 0.100354075),
+            (13, 0, 57.7284, 99.61068, 0.29326016, 0.12129991),
+            (14, 0, 28.794174, 22.71556, 0.0, 0.0),
+            (15, 0, 81.730385, 35.36617, -0.10664247, -0.06682816),
+            (16, 0, 45.813465, 46.857956, 0.0, 0.0),
+            (17, 0, 62.186398, 23.720314, 0.32035625, 0.3457808),
+            (18, 0, 66.50838, 2.7215505, 0.24554954, 0.27492177),
+            (19, 0, 10.708485, 20.836643, -0.4917209, 0.07763928),
+            (20, 0, 93.42984, 26.996405, -0.13249366, -0.10273451),
+            (21, 0, 27.512392, 26.59738, -0.18144196, 0.24009734),
+            (22, 0, 49.640312, 30.855663, 0.3860793, 0.24030383),
+            (23, 0, 21.607336, 22.231985, -0.43916434, 0.017501842),
+            (24, 0, 95.35634, 73.713394, -0.29775357, -0.09996039),
+            (25, 0, 22.20641, 26.652353, -0.43996054, 0.22188261),
+            (26, 0, 75.342354, 66.860725, -0.084283985, -0.1925511),
+            (27, 0, 26.076487, 71.042, -0.31317675, -0.14478768),
+            (28, 0, 8.703849, 89.43516, -0.34125668, -0.213627),
+            (29, 0, 36.191147, 66.88727, 0.2740392, -0.21805695),
+            (30, 1, 66.426056, 30.66008, -0.0663762, 0.17709559),
+            (31, 1, 54.648335, 96.127205, -0.18753277, -0.5539191),
+            (32, 1, 37.343327, 44.336857, -0.08530227, -0.13128844),
+            (33, 1, 81.82148, 39.674202, 0.0, 0.0),
+            (34, 1, 93.486145, 77.40221, -0.57715046, -0.17842689),
+            (35, 1, 12.184751, 73.40459, 0.3662348, -0.56765366),
+            (36, 1, 80.152794, 43.309513, 0.0, 0.0),
+            (37, 1, 49.207203, 10.168835, -0.02103356, 0.49204108),
+            (38, 1, 76.59301, 51.720932, 0.08789134, -0.12957639),
+            (39, 1, 47.207302, 71.15883, 0.061951715, -0.5128672),
+            (40, 1, 52.88111, 15.744123, -0.08721038, 0.3336721),
+            (41, 1, 6.5533953, 43.86229, 0.10055847, 0.047811843),
+            (42, 1, 64.62425, 39.23676, 0.16856721, -0.3889172),
+            (43, 1, 83.55255, 89.22017, -0.28562573, -0.56528723),
+            (44, 1, 63.263607, 79.154976, -0.05044388, -0.28106353),
+            (45, 1, 60.601295, 40.191418, -0.07995296, -0.45851648),
+            (46, 1, 9.72794, 41.31577, 0.2265716, 0.09559612),
+            (47, 1, 92.667885, 38.437172, -0.2920912, 0.007869312),
+            (48, 1, 26.063385, 19.792759, 0.0, 0.0),
+            (49, 1, 97.48592, 54.4641, -0.34415966, -0.24644624),
+            (50, 1, 88.45872, 38.725555, -0.12612228, -0.029637191),
+            (51, 1, 84.67061, 70.38177, -0.31024224, -0.55756783),
+            (52, 1, 83.42647, 65.97838, -0.18767235, -0.5038935),
+            (53, 1, 82.59621, 96.317696, -0.1169297, -0.42644694),
+            (54, 1, 95.456, 50.85628, -0.5262016, -0.26687455),
+            (55, 1, 86.22464, 48.84765, 0.033462554, -0.19079615),
+            (56, 1, 30.50481, 43.62297, 0.07062901, 0.03136504),
+            (57, 1, 72.86552, 16.939219, -0.043487944, 0.49243647),
+            (58, 1, 86.65627, 57.89437, -0.061401717, -0.21007611),
+            (59, 1, 18.980793, 86.34474, 0.74896264, -0.20204961),
+            (60, 0, 71.752335, 49.844692, 0.0, 0.0),
+            (61, 0, 47.44868, 52.296394, 0.04939255, 0.10606718),
+            (62, 1, 66.74706, 7.3653326, -0.2606249, 0.74068314),
+            (63, 0, 49.282272, 47.852085, 0.0, 0.0),
+            (64, 0, 51.32859, 52.56836, 0.0, 0.0),
+            (65, 1, 79.01178, 22.492609, 0.03511686, 0.51811945),
+            (66, 0, 55.905266, 52.123055, 0.07795453, 0.19239925),
+            (67, 1, 66.068985, 17.937496, -0.16572374, 0.561076),
+            (68, 0, 51.014286, 43.422222, 0.0, 0.0),
+            (69, 0, 52.81854, 49.11323, 0.0, 0.0),
+            (70, 1, 36.997673, 51.544407, -0.1540227, 0.01927786),
+            (71, 0, 54.712635, 44.59815, 0.0, 0.0),
+            (72, 1, 82.03834, 3.810079, -0.08911392, 0.9018506),
+            (73, 0, 59.395638, 45.286133, 0.0, 0.0),
+            (74, 0, 56.616848, 48.16334, 0.0, 0.0),
+            (75, 1, 5.640525, 79.36481, -0.10733636, -0.24528253),
+            (76, 0, 59.689896, 49.373306, 0.0, 0.0),
+            (77, 1, 53.69707, 22.261799, -0.0659461, 0.47618735),
+            (78, 0, 62.092407, 52.410973, 0.0, 0.0),
+            (79, 0, 63.153576, 47.227596, 0.0, 0.0),
+            (80, 1, 70.83351, 67.47885, -0.22307082, -0.26708654),
+            (81, 0, 64.005196, 50.44513, 0.0, 0.0),
+            (82, 1, 18.891235, 44.85592, 0.31269336, 0.018561617),
+            (83, 0, 69.09066, 51.85438, 0.0, 0.0),
+            (84, 0, 67.09685, 48.38671, 0.0, 0.0),
+            (85, 1, 12.913718, 60.473232, -0.337708, -0.1463277),
         ];
         assert_eq!(snapshot(&sim), expected);
     }

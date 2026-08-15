@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // Color
@@ -77,103 +77,128 @@ impl<'de> Deserialize<'de> for Color {
     }
 }
 
+impl Serialize for Color {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // Written as "#rrggbb" (mirroring `parse`), so a serialized config
+        // round-trips through `Config::from_toml` unchanged.
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Raw (unvalidated) schema
 // ---------------------------------------------------------------------------
 
 /// TOML shape of the config file. All values are validated in
 /// [`Config::resolve`]; this layer only enforces the schema and defaults.
-#[derive(Deserialize, Clone)]
+///
+/// `Serialize` exists so the config generator (`src/generate.rs`) can emit a
+/// complete config and round-trip it through the same schema it was validated
+/// against. `pub(crate)` — the raw schema is an implementation detail of
+/// config loading/generation, never part of the public API.
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct RawConfig {
-    x_size: Option<u64>,
-    y_size: Option<u64>,
+pub(crate) struct RawConfig {
+    pub(crate) x_size: Option<u64>,
+    pub(crate) y_size: Option<u64>,
     #[serde(default = "default_dt")]
-    dt: f32,
+    pub(crate) dt: f32,
     #[serde(default = "default_particle_radius")]
-    particle_radius: f32,
+    pub(crate) particle_radius: f32,
     #[serde(default = "default_min_radius")]
-    min_radius: f32,
+    pub(crate) min_radius: f32,
     #[serde(default = "default_max_radius")]
-    max_radius: f32,
+    pub(crate) max_radius: f32,
     #[serde(default = "default_repel")]
-    repel: f32,
+    pub(crate) repel: f32,
     #[serde(default = "default_friction")]
-    friction: f32,
+    pub(crate) friction: f32,
     #[serde(default = "default_initial_speed")]
-    initial_speed: f32,
+    pub(crate) initial_speed: f32,
     #[serde(default = "default_force_scale")]
-    force_scale: f32,
+    pub(crate) force_scale: f32,
     #[serde(default = "default_workers")]
-    workers: u32,
+    pub(crate) workers: u32,
     #[serde(default)]
-    particles: Vec<RawParticle>,
+    pub(crate) particles: Vec<RawParticle>,
     #[serde(default)]
-    sources: Vec<RawSource>,
+    pub(crate) sources: Vec<RawSource>,
     #[serde(default, rename = "particles-attraction")]
-    particles_attraction: Vec<RawAttraction>,
+    pub(crate) particles_attraction: Vec<RawAttraction>,
     #[serde(default, rename = "particles-transformations")]
-    particles_transformations: Vec<RawTransformation>,
+    pub(crate) particles_transformations: Vec<RawTransformation>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct RawParticle {
-    color: Color,
+pub(crate) struct RawParticle {
+    pub(crate) color: Color,
     #[serde(default)]
-    count: u32,
+    pub(crate) count: u32,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct RawSource {
-    particle: Color,
-    x: f32,
-    y: f32,
-    rate: f32,
-}
-
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct RawAttraction {
-    particle_a: Color,
-    particle_b: Color,
-    attraction: f32,
-}
-
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct RawTransformation {
+pub(crate) struct RawSource {
+    pub(crate) particle: Color,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) rate: f32,
+    /// Initial velocity (world units per tick); the source is a real particle
+    /// and moves under the same forces as everything else. `0` (default) =
+    /// starts at rest (but forces still move it). `vx`/`vy` are used instead
+    /// of a speed+direction so no cross-platform f32 trig enters the resolved
+    /// config (determinism).
     #[serde(default)]
-    ingredients: Vec<RawIngredient>,
+    pub(crate) vx: f32,
     #[serde(default)]
-    products: Vec<RawIngredient>,
+    pub(crate) vy: f32,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawAttraction {
+    pub(crate) particle_a: Color,
+    pub(crate) particle_b: Color,
+    pub(crate) attraction: f32,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawTransformation {
+    #[serde(default)]
+    pub(crate) ingredients: Vec<RawIngredient>,
+    #[serde(default)]
+    pub(crate) products: Vec<RawIngredient>,
     /// Energy released per firing (recoil for multi-product rules, blast for
     /// single-product rules); default `0.0`.
     #[serde(default)]
-    release_speed: f32,
+    pub(crate) release_speed: f32,
     /// Blast reach for single-product rules (ignored for multi-product);
     /// default `0.0` (no blast).
     #[serde(default)]
-    blast_radius: f32,
+    pub(crate) blast_radius: f32,
     /// Reaction distance: every selected ingredient must be within this of
     /// every other for the rule to fire. `None` (default) → the resolved
     /// `min_radius` (the Particle Life rest distance), so adjacent particles
     /// react by default instead of requiring hard-core overlap.
     #[serde(default)]
-    radius: Option<f32>,
+    pub(crate) radius: Option<f32>,
     /// Max times this rule fires per tick (re-running the greedy match each
     /// time, with within-rule feed-forward). Default `1` == today's
     /// single-firing behavior. `0` is rejected.
     #[serde(default = "default_max_firings")]
-    max_firings: u32,
+    pub(crate) max_firings: u32,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct RawIngredient {
-    particle: Color,
-    quantity: u32,
+pub(crate) struct RawIngredient {
+    pub(crate) particle: Color,
+    pub(crate) quantity: u32,
 }
 
 fn default_dt() -> f32 {
@@ -248,13 +273,22 @@ pub struct Config {
     pub transformations: Vec<Transformation>,
 }
 
-/// A particle emitter.
+/// A particle emitter. In the simulation each source is a **real, immortal
+/// particle** of its color (see `sim.rs`): it is placed at `(x, y)` with
+/// velocity `(vx, vy)` (world units per tick), participates in forces,
+/// integration, wrapping, and collisions like any other particle, and is
+/// **never** selected by transformations — it cannot be consumed or deleted.
+/// It keeps emitting at `rate` from wherever it currently is.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub color_index: usize,
     pub x: f32,
     pub y: f32,
     pub rate: f32,
+    /// Initial velocity; the source is pushed around by the same forces as
+    /// every other particle.
+    pub vx: f32,
+    pub vy: f32,
 }
 
 /// A particle → particle conversion rule: consumes `ingredients` (greedy,
@@ -461,11 +495,15 @@ impl Config {
                     s.particle.to_hex()
                 )));
             }
+            let vx = finite(&format!("sources[{i}].vx"), s.vx)?;
+            let vy = finite(&format!("sources[{i}].vy"), s.vy)?;
             sources.push(Source {
                 color_index,
                 x: s.x,
                 y: s.y,
                 rate: s.rate,
+                vx,
+                vy,
             });
         }
 
@@ -590,7 +628,7 @@ impl fmt::Display for Config {
         if !self.sources.is_empty() {
             writeln!(f, "sources:")?;
             for s in &self.sources {
-                writeln!(
+                write!(
                     f,
                     "  {} @ ({}, {}) rate {}",
                     self.palette[s.color_index].to_hex(),
@@ -598,6 +636,10 @@ impl fmt::Display for Config {
                     s.y,
                     s.rate
                 )?;
+                if s.vx != 0.0 || s.vy != 0.0 {
+                    write!(f, " v ({}, {})", s.vx, s.vy)?;
+                }
+                writeln!(f)?;
             }
         }
 
@@ -1349,6 +1391,8 @@ attraction = {val}
                 x: f32::NAN,
                 y: 0.0,
                 rate: 1.0,
+                vx: 0.0,
+                vy: 0.0,
             }],
             ..base.clone()
         })
@@ -1362,12 +1406,38 @@ attraction = {val}
                 x: 0.0,
                 y: 0.0,
                 rate: f32::INFINITY,
+                vx: 0.0,
+                vy: 0.0,
             }],
-            ..base
+            ..base.clone()
         })
         .unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
         assert!(err.to_string().contains("rate"));
+
+        // Non-finite source velocity is rejected too (vx/vy must be finite).
+        for key in ["vx", "vy"] {
+            let mut s = RawSource {
+                particle: color,
+                x: 0.0,
+                y: 0.0,
+                rate: 1.0,
+                vx: 0.0,
+                vy: 0.0,
+            };
+            if key == "vx" {
+                s.vx = f32::NAN;
+            } else {
+                s.vy = f32::INFINITY;
+            }
+            let err = Config::resolve(RawConfig {
+                sources: vec![s],
+                ..base.clone()
+            })
+            .unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)));
+            assert!(err.to_string().contains(key), "error: {err}");
+        }
     }
 
     #[test]
@@ -1767,5 +1837,147 @@ quantity = 1
         }
         let err = Config::from_toml(&toml).unwrap_err();
         assert!(err.to_string().contains("65536"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn raw_config_serializes_and_reparses() {
+        // The generator relies on the raw schema round-tripping through
+        // `toml::to_string` -> `Config::from_toml` unchanged.
+        let a = Color::parse("#aBcDeF").unwrap();
+        let b = Color::parse("#00ff00").unwrap();
+        let raw = RawConfig {
+            x_size: Some(600),
+            y_size: Some(400),
+            dt: 0.1,
+            particle_radius: 2.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.5,
+            initial_speed: 10.0,
+            force_scale: 1.0,
+            workers: 8,
+            particles: vec![
+                RawParticle {
+                    color: a,
+                    count: 500,
+                },
+                RawParticle {
+                    color: b,
+                    count: 700,
+                },
+            ],
+            sources: vec![RawSource {
+                particle: a,
+                x: 100.0,
+                y: 200.0,
+                rate: 1.5,
+                vx: -2.5,
+                vy: 3.0,
+            }],
+            particles_attraction: vec![RawAttraction {
+                particle_a: a,
+                particle_b: b,
+                attraction: 0.5,
+            }],
+            particles_transformations: vec![RawTransformation {
+                ingredients: vec![RawIngredient {
+                    particle: a,
+                    quantity: 2,
+                }],
+                products: vec![RawIngredient {
+                    particle: b,
+                    quantity: 1,
+                }],
+                release_speed: 3.0,
+                blast_radius: 40.0,
+                radius: Some(12.0),
+                max_firings: 4,
+            }],
+        };
+
+        let text = toml::to_string(&raw).expect("raw config should serialize");
+        // Color serializes as its lowercase "#rrggbb" hex string.
+        assert!(text.contains("color = \"#abcdef\""), "{text}");
+
+        let cfg = Config::from_toml(&text).expect("serialized config should re-parse");
+        assert_eq!(cfg.palette.len(), 2);
+        assert_eq!(cfg.palette[0], a);
+        assert_eq!(cfg.palette[1], b);
+        assert_eq!(cfg.x_size, 600);
+        assert_eq!(cfg.sources.len(), 1);
+        assert_eq!(cfg.sources[0].vx, -2.5);
+        assert_eq!(cfg.sources[0].vy, 3.0);
+        assert_eq!(cfg.attraction[0][1], 0.5);
+        let t = &cfg.transformations[0];
+        assert_eq!(t.ingredients[0].quantity, 2);
+        assert_eq!(t.products[0].color_index, 1);
+        assert_eq!(t.release_speed, 3.0);
+        assert_eq!(t.blast_radius, 40.0);
+        assert_eq!(t.radius, 12.0);
+        assert_eq!(t.max_firings, 4);
+    }
+
+    #[test]
+    fn serialized_death_rule_and_none_radius_round_trip() {
+        // Empty products serialize as `[]` (death), and `radius: None` is
+        // omitted — both re-parse with the same semantics.
+        let a = Color::parse("#ff0000").unwrap();
+        let raw = RawConfig {
+            x_size: Some(10),
+            y_size: Some(10),
+            dt: 0.1,
+            particle_radius: 2.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.5,
+            initial_speed: 10.0,
+            force_scale: 1.0,
+            workers: 8,
+            particles: vec![RawParticle { color: a, count: 1 }],
+            sources: vec![],
+            particles_attraction: vec![],
+            particles_transformations: vec![RawTransformation {
+                ingredients: vec![RawIngredient {
+                    particle: a,
+                    quantity: 1,
+                }],
+                products: vec![],
+                release_speed: 0.0,
+                blast_radius: 0.0,
+                radius: None,
+                max_firings: 1,
+            }],
+        };
+        let text = toml::to_string(&raw).expect("serialize");
+        assert!(text.contains("products = []"), "{text}");
+        // `radius: None` is omitted — the transformation table has no
+        // standalone `radius =` key (min_radius etc. are separate keys).
+        assert!(!text.lines().any(|l| l.starts_with("radius =")), "{text}");
+        let cfg = Config::from_toml(&text).expect("re-parse");
+        let t = &cfg.transformations[0];
+        assert!(t.products.is_empty());
+        // `radius` omitted -> the resolved min_radius, exactly as on disk.
+        assert_eq!(t.radius, cfg.min_radius);
+    }
+
+    #[test]
+    fn source_velocity_defaults_and_parses() {
+        // Omitted -> 0.0 (stationary start; forces still move it).
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 5.0\ny = 5.0\nrate = 1.0\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.sources[0].vx, 0.0);
+        assert_eq!(cfg.sources[0].vy, 0.0);
+
+        // Explicit velocity (any finite value, including negative).
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 5.0\ny = 5.0\nrate = 1.0\nvx = -2.5\nvy = 3.25\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.sources[0].vx, -2.5);
+        assert_eq!(cfg.sources[0].vy, 3.25);
     }
 }

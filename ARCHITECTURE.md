@@ -29,12 +29,13 @@ Single crate (`particle-sim`, edition 2024) with a `lib`, a `bin`, and an `examp
 
 ```
 src/
-  lib.rs          re-exports config, recording, rng, sim
+  lib.rs          re-exports config, generate, recording, rng, sim
   config.rs       TOML → validated, resolved Config
+  generate.rs     random config generator (`gen`): backbone chain + fixpoints
   sim.rs          Sim + Particle, tick pipeline, physics helpers, SpatialHash
   recording.rs    PTS1 binary write/read
   rng.rs          seeded ChaCha8Rng wrapper
-  main.rs         [bin] clap CLI, run/play dispatch, `mod render;`
+  main.rs         [bin] clap CLI, run/play/gen dispatch, `mod render;`
   render.rs       [bin] macroquad window, camera, loops
 examples/
   wasm_demo.rs    wasm-bindgen exports over the core
@@ -44,7 +45,7 @@ example.toml      demo config
 perf.toml         force-heavy benchmark config (100k particles)
 collide.toml      collision-heavy benchmark config
 emit_transform.toml  emit/transform-heavy benchmark config
-plan.md           multi-threading milestone plan + measured results
+plan.md           milestone plan(s) + measured results
 ```
 
 The `lib` target compiles with no `macroquad`/`clap`; `render.rs` belongs to the `bin` and
@@ -70,7 +71,10 @@ pub struct Config {
     pub attraction: Vec<Vec<f32>>,     // [a][b]; missing pair == 0.0
     pub transformations: Vec<Transformation>,
 }
-pub struct Source { pub color_index: usize, pub x: f32, pub y: f32, pub rate: f32 }
+pub struct Source {
+    pub color_index: usize, pub x: f32, pub y: f32, pub rate: f32,
+    pub vx: f32, pub vy: f32,   // initial velocity; the source is a live particle
+}
 pub struct Transformation {
     pub ingredients: Vec<Ingredient>,   // consumed (greedy, mutually-within-radius)
     pub products: Vec<Ingredient>,      // spawned at the centroid; empty == death (spawn nothing)
@@ -161,11 +165,13 @@ the only public entry points.
 emit → forces → integrate → wrap → collide → transform
 ```
 
-1. **emit** — each source accumulates `rate`; `floor(acc)` particles spawn at the source
-   position (wrapped) with a random velocity of magnitude `<= initial_speed` in a random
-   direction (drawn from the retained seeded `rng`, so it is deterministic; zero when
-   `initial_speed == 0`); the fractional remainder is kept. This makes fractional rates
-   deterministic.
+1. **emit** — each source is itself an **immortal particle** (see "Mobile source
+   particles" in the decision log): its live position (updated by the previous tick's
+   integrate/wrap/collide) is where it emits from. The source accumulates `rate`;
+   `floor(acc)` particles spawn at that position (wrapped) with a random velocity of
+   magnitude `<= initial_speed` in a random direction (drawn from the retained seeded
+   `rng`, so it is deterministic; zero when `initial_speed == 0`); the fractional
+   remainder is kept. This makes fractional rates deterministic.
 2. **forces** — rebuild the spatial hash; split the outer index range `[0, n)` into
    `workers` contiguous chunks; chunk `k` scans every unordered pair `(i, j)`, `j > i`,
    with `i` in its range and applies equal-and-opposite acceleration into its **own**
@@ -425,12 +431,17 @@ caps, palette top-byte check, `color_index < palette.len()`) and fails with
 ```
 particle-sim run <config.toml> [--seed u64] [--speed f32] [--headless <file> --ticks u64]
 particle-sim play <recording.file>
+particle-sim gen [--colors N] [--sources S] [--extra K] [--seed u64] [--out FILE]
 ```
 
 - `--headless` requires `--ticks`; `--ticks` is otherwise ignored (live runs until quit).
 - Seed omitted → generated via `rand::random()`, printed, then used. The sim itself only
   consumes the resolved `u64`.
 - `play` reads + validates the recording, prints a summary, then opens the replay window.
+- `gen` asks for anything not given as a flag (Enter = default, EOF = defaults, invalid
+  input re-prompts), generates a random-but-valid config whose chemistry is guaranteed
+  reachable (G1) and extinguishable (G2), self-verifies it, and writes the file (or prints
+  it for `--out -`). It never opens a window and never touches the sim runtime.
 
 ## 11. WebAssembly
 
@@ -493,6 +504,7 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Transform energy | exothermic + momentum-conserving: products spawn with `v_share = P/n_products`; `release_speed > 0` adds recoil (multi-product, random axis, one `Rng` draw) or a blast (1-product, geometric axis, no draw) | Restores life-like motion through the *open* parts of the sim (sources in, friction out) instead of copying Particle Life's non-reciprocal "walking" trick — forces stay Newtonian and momentum stays exactly conserved; a closed system with friction still relaxes to a crystal, but sources + exothermic transforms keep entropy flowing (plan.md "Exothermic transformations"). One-time deterministic output change (golden re-captured). |
 | Reaction rate | per-rule `max_firings` cap (default 1), re-running the greedy match per firing with within-rule feed-forward | The old "at most once per tick" decoupled rate from abundance, so there was no stable equilibrium to tune to (rate ∝ concentration is the negative feedback that self-balances populations). Default 1 is byte-identical (no golden change); `max_firings > 1` is opt-in and O(k·n) per rule per tick. |
 | Death | empty `products` = consume the ingredients and spawn nothing (no `Rng`, energy knobs ignored) | Total count could only grow (sources + splits in, capped fusion out) — the fuel pile-up seen while tuning `config.toml`. Death is the mass sink that balances sources; momentum is discarded by design ("death-with-blast" annihilation is a non-goal, revisit if wanted). |
+| Mobile source particles | each `[[sources]]` entry is a **real, immortal particle** (`is_source`) of its color: placed at `(x, y)` with config velocity `vx`/`vy`, it participates in forces/integrate/wrap/collide like any particle and keeps emitting at `rate` from its live position; `transform` never selects it (no rule can consume or delete a source) | A stationary emitter is a point of eternal "magic"; making it a particle lets sources drift, be herded by the chemistry, and leave trails, while "can't be deleted" keeps the mass inflow guaranteed. `vx`/`vy` are the velocity vector (no trig in the resolved config — cross-machine determinism). Sources draw no `Rng` (velocity is config, not sampled), so the draw order is unchanged. One-time deterministic output change for configs **with sources** (golden re-captured; source-free configs are bit-identical). |
 | Dropped: thermal bath / emitter jets | mechanisms 4 (`temperature`) and 5 (directional emitter jets) from the exothermic discussion are **not** implemented | Recoil/blast proved sufficient to restore motion; revisit separately if they don't (plan.md §10). |
 | Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
 | Determinism | stable order, fixed pair order, fixed-reduction-order threading | The product's core promise; beats raw throughput. |
@@ -501,6 +513,8 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | GPU backend | **dropped** (was planned as an optional wgpu accelerator, plan.md §2) | B1 worked at small scale, but the wgpu 30 readback map-state failed nondeterministically after sustained submission batches (map rejected / buffer reported invalid; root cause in the wgpu API/core lifecycle, not our kernels). Not worth the milestone; no GPU code remains, and the CPU canonical path was never touched. Revisit with a newer wgpu or pooled staging + `map_buffer_on_submit`. |
 | Interactive cadence | time-budget the sim per frame (`MAX_SIM_SECS_PER_FRAME`) and drop the backlog when the budget is hit | A heavy config at high speed compounds owed ticks into a freeze ("spiral of death"); dropping the backlog makes it degrade smoothly to its throughput ceiling instead. |
 | Collision hash | touch-sized cell `max(2·radius, max(x,y)/512)`, separate from the force hash | Collision only cares about the touch distance; the force-sized cell walked ~20× too many pairs. Deterministic: same pair *set*, new canonical resolution order (golden re-captured). |
+| Random config generation | `gen` subcommand: a seeded `ChaCha8Rng` shapes a complete config; a minimal backbone chain (root source → every non-source in order → terminal death rule, plus each other source → chain head) forces reachability (G1) and extinction (G2), then monotone random extras add richness; `generate` serializes via the `Raw*` `Serialize` impls, re-parses through `Config::from_toml`, and re-runs both fixpoint checks before returning | Hand-writing working chemistry is fiddly and easy to get wrong (colors that can never be produced or removed — exactly what the tuning effort hit); the two graph properties are what "the chemistry is well-formed" means. Balance/steady-state is explicitly out of scope (that is the hand-tuned part; plan.md "Random config generator CLI"). The generator's RNG is config-generation-only — not part of the sim determinism tuple. |
+| No single-particle transformations | every generated rule consumes `2..=5` ingredient particles (same color allowed, smaller more probable) and produces `0` (death) or `1..=10` particles (smaller more probable); the backbone uses the root source as a catalyst (`{s_0, s_0} → {n_0}`, `{n_i, s_0} → {n_{i+1}}`, `{n_{M-1}, s_0} → ∅`) | One-particle conversions felt "cheap" and made the chemistry too permissive; requiring ≥ 2 reactants makes reactions feel like real chemistry while the catalyst keeps G1/G2 exact (always-derivable + every color extinguishable). Counts are weighted small (`pick_small` linear decay) so configs stay lively instead of demanding huge ingredient piles. Enforced by `no_single_particle_rules` inside `generate` and pinned by grid/statistical tests. |
 | Collision detection | parallel over `workers` chunks + serial resolution in chunk order | Detection is the expensive, embarrassingly parallel part; resolution mutates shared particles and is order-sensitive (must stay serial). Bit-identical to serial detection. |
 | Cell size | two grids: force `max(max_radius, 2·radius)`; collision touch-sized, capped 512 cells/axis | One hash can't serve both steps efficiently; two instances keep both rebuilds reallocation-free. |
 | Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |

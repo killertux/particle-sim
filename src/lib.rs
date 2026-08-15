@@ -6,6 +6,7 @@
 //! PRNG. See ARCHITECTURE.md.
 
 pub mod config;
+pub mod generate;
 pub mod recording;
 pub mod rng;
 pub mod sim;
