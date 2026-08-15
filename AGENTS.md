@@ -38,7 +38,7 @@ python3 -m http.server   # open index.html
 |---|---|
 | `src/lib.rs` | Re-exports `config`, `generate`, `recording`, `rng`, `sim`. |
 | `src/config.rs` | TOML → validated `Config` (serde + toml). `pub(crate)` `Raw*` serde structs (also `Serialize`d) → `Config::resolve`. |
-| `src/generate.rs` | Random config generator (`gen`): seeded backbone-chain construction + fixpoint self-verify guaranteeing reachability (G1) / extinction (G2). |
+| `src/generate.rs` | Random config generator (`gen`): seeded backbone-chain construction + fixpoint self-verify guaranteeing reachability (G1) / extinction (G2) / mass-decreasing chemistry (G3). |
 | `src/sim.rs` | `Sim` + `Particle`, the `tick()` pipeline, physics helpers, `SpatialHash` (two instances: force-sized + touch-sized). |
 | `src/recording.rs` | `PTS1` binary `Recording` write/read. |
 | `src/rng.rs` | `Rng(ChaCha8Rng)` seeded wrapper. |
@@ -151,13 +151,14 @@ only).
 - **Recording stores no velocity/id** — only `(color_index, x, y)` per particle, and `dt`
   is widened to `f64`. `push_frame` snapshots `Sim::particles()` in id order.
 - **Config validation** (in `Config::resolve`, private): at least one `[[particles]]`;
-  colors unique; attraction in `[-1,1]`; sources/attractions/transformations may only
-  reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`; source
-  `x`/`y`/`vx`/`vy` finite (any velocity value is legal); transformation `ingredients`
-  non-empty with `quantity >= 1` per entry; `products` may be **empty** ("death") but each
-  existing entry has `quantity >= 1`; `release_speed` / `blast_radius` finite `>= 0`
-  (defaults `0.0`); `max_firings >= 1` (default `1`, `0` rejected). Add new validation
-  there plus a test, not in `main.rs`.
+  colors unique; particle `mass > 0` finite (default `1.0`; `0`/negative/NaN rejected with
+  an error naming the color); attraction in `[-1,1]`; sources/attractions/transformations
+  may only reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`;
+  source `x`/`y`/`vx`/`vy` finite (any velocity value is legal); transformation
+  `ingredients` non-empty with `quantity >= 1` per entry; `products` may be **empty**
+  ("death") but each existing entry has `quantity >= 1`; `release_speed` / `blast_radius`
+  finite `>= 0` (defaults `0.0`); `max_firings >= 1` (default `1`, `0` rejected). Add new
+  validation there plus a test, not in `main.rs`.
 - **Headless CLI invariant:** `--headless` requires `--ticks`. `--ticks` is ignored in
   interactive mode (it only means "how many ticks to simulate" for headless).
 - **The benchmark test is `#[ignore]`d** and self-contained (mirrors `perf.toml`), so it
@@ -181,8 +182,22 @@ only).
 - **Friction lives in `integrate`** — `v *= 1 − friction` *before* `pos += v · dt`
   (matching Particle Life). Per-particle and order-independent, so `par_iter_mut` stays
   bit-identical to serial. `friction` validates to `[0, 1]`; `0` disables damping.
+- **`friction` defaults to `0.0`** (was `0.5`): it is the entropy sink that dissipates
+  momentum, so a momentum-conserving sim turns it off by default. `default_friction()` in
+  `config.rs` is the only change — validation and semantics are untouched. This flipped the
+  default for every config that **omits** `friction` (including the golden) — a one-time
+  trajectory change, re-captured in the golden's provenance. Configs that set `friction`
+  explicitly (e.g. `example.toml` `0.5`, `config.toml` `0.05`) are unaffected.
+- **Mass is a per-color `> 0` f32** (`[[particles]] mass`, default `1.0`), resolved into
+  `Config.masses` parallel to `palette`/`initial_counts` and validated with the
+  `positive_finite` helper (error names the color; `0`/negative/NaN all rejected — `F/m`
+  would blow up or reverse inertia). It is **config data, never sampled**: mass adds no
+  `Rng` draws anywhere, so the draw order is unchanged. `m = 1.0` is bit-identical to the
+  pre-mass code: `a = F/1 = F` (`x/1.0 == x` exactly), `v_share = P/1 = P/M_out`, and the
+  impulse kicks `I·û/1 = I·û`. Keep that no-op property — don't "simplify" the divisions
+  away and don't let a future change make mass affect unit-mass configs.
 - **`interaction_radius_max` is renamed `max_radius`** and joined by `min_radius`,
-  `repel`, `friction` (defaults 20/80/1/0.5). The range is now **decoupled from the
+  `repel`, `friction` (defaults 20/80/1/0.0). The range is now **decoupled from the
   attraction factor**; `max_radius > min_radius` strictly (the tent's half-range must be
   non-zero). The old key no longer parses (`deny_unknown_fields`).
 - **`wrap_pos` clamps `rem_euclid`'s rounding**: a true remainder within half an ulp below
@@ -211,15 +226,24 @@ only).
   `min_radius` apart) react without setting it. The old hard-core touch semantics made
   multi-ingredient rules silently never fire under repulsion — set `radius` explicitly
   (e.g. `radius = 4.0`) only to pin a fixed small reaction distance.
-- **Products are momentum-conserving** (`v_share = P / n_products`, where `P` is the
-  consumed particles' total velocity summed in `selected` order) — the old behavior spawned
-  at rest. `release_speed > 0` adds energy: **recoil** for `n_products >= 2` (first two
-  products get `± release_speed·û` along `random_direction`, one `Rng` draw per firing) and
-  **blast** for `n_products == 1` (product + lowest-index neighbor within `blast_radius`
-  pushed apart along the geometric `wrap_delta` axis, **no** `Rng` draw; coincident
-  `d2 == 0` candidates are skipped and no in-range neighbor means the energy is lost).
-  Changing the recoil draw order changes later trajectories for configs with
-  `release_speed > 0` → regenerate the golden (see §Non-negotiables 1).
+- **Products are momentum-conserving with mass** (`v_share = P / M_out`, where `P` is the
+  consumed particles' total **mass-weighted** momentum `Σ m·v` summed in `selected` order
+  and `M_out` is the products' total mass — the reactants' center-of-mass velocity, so
+  `Σ m_j·v_share = P` mathematically; in f32, to within rounding of the per-product
+  `m_j · v_share` terms — exact when every mass is 1). `release_speed > 0` adds energy as
+  an **impulse** `I`:
+  **recoil** for `n_products >= 2` (first two products get `Δv = ± I·û/m` along
+  `random_direction`, one `Rng` draw per firing) and **blast** for `n_products == 1`
+  (product + lowest-index neighbor within `blast_radius` pushed apart along the geometric
+  `wrap_delta` axis with `Δv = ∓ I·û/m`, **no** `Rng` draw; coincident `d2 == 0`
+  candidates are skipped and no in-range neighbor means the energy is lost). Impulses are
+  equal-and-opposite in **momentum** (`m_a·Δv_a + m_b·Δv_b = 0`), so the whole-system
+  momentum is conserved under unequal masses; with all `m == 1` every formula reduces to
+  the pre-mass one (`I·û/1 = I·û`). The death branch (`rule.products.is_empty()`, the
+  structural check — not `m_out == 0`) discards the reactants' momentum — the intended
+  sink. Changing the recoil
+  draw order changes later trajectories for configs with `release_speed > 0` → regenerate
+  the golden (see §Non-negotiables 1).
 - **A rule fires up to `max_firings` times per tick** (default `1` == the old
   single-firing body, byte-identical), re-running the greedy match each time and stopping
   at the first miss; a firing's products are visible to the **next firing of the same
@@ -248,9 +272,22 @@ only).
   deterministically as a hand-written one. G1/G2 come from a minimal backbone chain (root
   source → every non-source in order → terminal death rule, plus each other source → chain
   head) and the monotone extras on top; `generate` serializes, re-parses through
-  `Config::from_toml`, and re-runs both fixpoint checks before returning, so a broken
-  config is an internal error, never a written file. The draw order in `build_raw` is
-  fixed and pinned by the per-seed byte-identity tests — don't reorder draws.
+  `Config::from_toml`, and re-runs the fixpoint checks **plus `all_mass_decreasing` (G3)**
+  before returning, so a broken config is an internal error, never a written file. The
+  draw order in `build_raw` is fixed (world/physics → colors → source shuffle → **masses**
+  → counts → sources → backbone → extras → attraction) and pinned by the per-seed
+  byte-identity tests — don't reorder draws. Mass assignment guarantees the backbone is
+  mass-decreasing by construction: sources share `src_mass = U[2, 4]`, `m(n_0) =
+  U[0.25, 2·src_mass)` (open range), and the chain multiplies by `U[0.6, 0.95]` with a
+  `0.25` floor (non-increasing) — every `{n_i, s_0} → {n_{i+1}}` is then mass-decreasing
+  because `x + x == 2x` exactly and `m ≤ 8` (no rounding-to-self). `friction` is always
+  `0.0` (removed one draw). Extras are retried up to 5× to find mass-decreasing products
+  and fall back to death — **the acceptance sums (`m_in`/`m_out`) and the
+  `all_mass_decreasing` self-check must both run in f64** (masses are f32, exact in f64;
+  quantities ≤ 10): an f32 acceptance can round `m_out < m_in` for a mass-identical rule
+  and then the f64 self-check hard-fails `generate` with `GenerateError::Internal` for a
+  legal seed (fixed in the mass-feature review; `mass_decreasing_acceptance_matches_self_check`
+  pins the exact regression seeds).
 - **No single-particle transformations in generated configs.** Every rule consumes
   `2..=5` ingredient particles (same color allowed; smaller more probable via
   `pick_small`'s linear decay) and produces `0` (death, ~1/4 of extras) or `1..=10`

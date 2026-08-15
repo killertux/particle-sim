@@ -237,12 +237,12 @@ fn cmd_gen(
         print!("{text}");
         // Summary to stderr so stdout stays clean, pipeable TOML.
         eprintln!(
-            "{colors} colors, {sources} sources, {n_rules} reactions -> stdout (reachable ✓, extinguishable ✓)"
+            "{colors} colors, {sources} sources, {n_rules} reactions -> stdout (reachable ✓, extinguishable ✓, mass-decreasing ✓)"
         );
     } else {
         std::fs::write(&out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
         println!(
-            "{colors} colors, {sources} sources, {n_rules} reactions -> wrote {} (reachable ✓, extinguishable ✓)",
+            "{colors} colors, {sources} sources, {n_rules} reactions -> wrote {} (reachable ✓, extinguishable ✓, mass-decreasing ✓)",
             out.display()
         );
     }

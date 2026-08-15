@@ -1,0 +1,428 @@
+x_size = 1310
+y_size = 615
+dt = 0.13361871
+particle_radius = 3.530058
+min_radius = 14.879515
+max_radius = 78.49534
+repel = 1.3389201
+friction = 0.0
+initial_speed = 5.6018867
+force_scale = 0.9835572
+workers = 8
+
+[[particles]]
+color = "#ce0d32"
+count = 2494
+mass = 3.5504732
+
+[[particles]]
+color = "#699fb3"
+count = 2068
+mass = 2.2914896
+
+[[particles]]
+color = "#eb7903"
+count = 1234
+mass = 2.1082885
+
+[[particles]]
+color = "#237f1d"
+count = 1931
+mass = 1.7880037
+
+[[particles]]
+color = "#7da589"
+count = 2328
+mass = 0.8902646
+
+[[particles]]
+color = "#4bd354"
+count = 1426
+mass = 1.0609413
+
+[[particles]]
+color = "#0c6ff6"
+count = 2042
+mass = 1.6851182
+
+[[particles]]
+color = "#81ccf7"
+count = 2605
+mass = 2.4561307
+
+[[particles]]
+color = "#3836ec"
+count = 2177
+mass = 3.37019
+
+[[particles]]
+color = "#147398"
+count = 2585
+mass = 5.4728136
+
+[[sources]]
+particle = "#3836ec"
+x = 493.7591
+y = 457.9734
+rate = 2.20503
+vx = -0.8458414
+vy = -0.01685524
+
+[[particles-attraction]]
+particle_a = "#ce0d32"
+particle_b = "#ce0d32"
+attraction = -0.69850016
+
+[[particles-attraction]]
+particle_a = "#ce0d32"
+particle_b = "#699fb3"
+attraction = -0.14862823
+
+[[particles-attraction]]
+particle_a = "#ce0d32"
+particle_b = "#0c6ff6"
+attraction = 0.73444295
+
+[[particles-attraction]]
+particle_a = "#699fb3"
+particle_b = "#eb7903"
+attraction = 0.10996866
+
+[[particles-attraction]]
+particle_a = "#699fb3"
+particle_b = "#237f1d"
+attraction = -0.099018574
+
+[[particles-attraction]]
+particle_a = "#699fb3"
+particle_b = "#7da589"
+attraction = -0.8371966
+
+[[particles-attraction]]
+particle_a = "#699fb3"
+particle_b = "#0c6ff6"
+attraction = 0.86625195
+
+[[particles-attraction]]
+particle_a = "#eb7903"
+particle_b = "#eb7903"
+attraction = -0.5213561
+
+[[particles-attraction]]
+particle_a = "#eb7903"
+particle_b = "#237f1d"
+attraction = -0.8857465
+
+[[particles-attraction]]
+particle_a = "#eb7903"
+particle_b = "#147398"
+attraction = 0.09568572
+
+[[particles-attraction]]
+particle_a = "#237f1d"
+particle_b = "#237f1d"
+attraction = 0.39456987
+
+[[particles-attraction]]
+particle_a = "#237f1d"
+particle_b = "#3836ec"
+attraction = 0.47892785
+
+[[particles-attraction]]
+particle_a = "#237f1d"
+particle_b = "#147398"
+attraction = -0.51632977
+
+[[particles-attraction]]
+particle_a = "#7da589"
+particle_b = "#7da589"
+attraction = 0.18393993
+
+[[particles-attraction]]
+particle_a = "#7da589"
+particle_b = "#0c6ff6"
+attraction = -0.9394133
+
+[[particles-attraction]]
+particle_a = "#7da589"
+particle_b = "#81ccf7"
+attraction = -0.99770904
+
+[[particles-attraction]]
+particle_a = "#7da589"
+particle_b = "#147398"
+attraction = 0.88991857
+
+[[particles-attraction]]
+particle_a = "#4bd354"
+particle_b = "#81ccf7"
+attraction = -0.23387265
+
+[[particles-attraction]]
+particle_a = "#81ccf7"
+particle_b = "#3836ec"
+attraction = -0.983716
+
+[[particles-attraction]]
+particle_a = "#3836ec"
+particle_b = "#3836ec"
+attraction = 0.784683
+
+[[particles-attraction]]
+particle_a = "#3836ec"
+particle_b = "#147398"
+attraction = -0.87244415
+
+[[particles-attraction]]
+particle_a = "#147398"
+particle_b = "#147398"
+attraction = 0.7640457
+
+[[particles-transformations]]
+release_speed = 6.9211845
+blast_radius = 45.57356
+max_firings = 5
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 2
+
+[[particles-transformations.products]]
+particle = "#147398"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 7
+
+[[particles-transformations.ingredients]]
+particle = "#147398"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#ce0d32"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 9
+
+[[particles-transformations.ingredients]]
+particle = "#ce0d32"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#81ccf7"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.106277466
+blast_radius = 92.736855
+max_firings = 1
+
+[[particles-transformations.ingredients]]
+particle = "#81ccf7"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#699fb3"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 7.2599106
+blast_radius = 60.869442
+max_firings = 8
+
+[[particles-transformations.ingredients]]
+particle = "#699fb3"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#eb7903"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 10
+
+[[particles-transformations.ingredients]]
+particle = "#eb7903"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#237f1d"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 2
+
+[[particles-transformations.ingredients]]
+particle = "#237f1d"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#0c6ff6"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 6
+
+[[particles-transformations.ingredients]]
+particle = "#0c6ff6"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#4bd354"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 2
+
+[[particles-transformations.ingredients]]
+particle = "#4bd354"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#7da589"
+quantity = 1
+
+[[particles-transformations]]
+products = []
+release_speed = 0.0
+blast_radius = 0.0
+max_firings = 7
+
+[[particles-transformations.ingredients]]
+particle = "#7da589"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 7.2953167
+blast_radius = 76.37777
+radius = 97.01329
+max_firings = 6
+
+[[particles-transformations.ingredients]]
+particle = "#81ccf7"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#0c6ff6"
+quantity = 1
+
+[[particles-transformations.products]]
+particle = "#81ccf7"
+quantity = 1
+
+[[particles-transformations]]
+products = []
+release_speed = 0.0
+blast_radius = 0.0
+radius = 90.3705
+max_firings = 7
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 1
+
+[[particles-transformations.ingredients]]
+particle = "#699fb3"
+quantity = 1
+
+[[particles-transformations]]
+products = []
+release_speed = 0.0
+blast_radius = 0.0
+radius = 48.54705
+max_firings = 1
+
+[[particles-transformations.ingredients]]
+particle = "#699fb3"
+quantity = 2
+
+[[particles-transformations]]
+release_speed = 2.1616135
+blast_radius = 113.89312
+radius = 44.24665
+max_firings = 9
+
+[[particles-transformations.ingredients]]
+particle = "#81ccf7"
+quantity = 2
+
+[[particles-transformations.products]]
+particle = "#699fb3"
+quantity = 1
+
+[[particles-transformations]]
+release_speed = 6.8462963
+blast_radius = 0.0
+radius = 100.052635
+max_firings = 10
+
+[[particles-transformations.ingredients]]
+particle = "#147398"
+quantity = 4
+
+[[particles-transformations.products]]
+particle = "#81ccf7"
+quantity = 2
+
+[[particles-transformations]]
+release_speed = 0.0
+blast_radius = 0.0
+radius = 106.34969
+max_firings = 4
+
+[[particles-transformations.ingredients]]
+particle = "#3836ec"
+quantity = 4
+
+[[particles-transformations.products]]
+particle = "#eb7903"
+quantity = 1

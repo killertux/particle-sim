@@ -1,195 +1,360 @@
-# plan.md — Mobile source particles
+# plan.md — Particle-centric snapshot transform (remove `max_firings`)
 
-Status: **DONE** — implemented and verified.
+Status: **PLANNED** (not implemented — this document is the spec to implement against).
 
 ## 0. Why
 
-A `[[sources]]` entry used to be a *point* that emits: a fixed `(x, y)` with no body, no
-motion, and no interaction. The world's only guaranteed mass inflow was therefore bolted
-to a single spot of "eternal magic". This feature makes every source a **real, immortal
-particle** of its color:
+The transform step today is **rule-centric with a per-rule firing cap** (`max_firings`,
+default `1`): for each rule in config order, re-run a greedy match up to `max_firings`
+times, with within-rule and cross-rule feed-forward (`src/sim.rs:503-733`). That cap was
+added for two reasons:
 
-- it has a position and a velocity (`vx`/`vy`), and it moves under the exact same
-  forces, integration, wrapping, and collisions as every other particle;
-- it keeps emitting at `rate`, from wherever it currently is (a drifting source leaves a
-  trail);
-- it **cannot be deleted**: transformations never select it as an ingredient, so no rule
-  — including a death rule — can consume it.
+1. **Rate ∝ abundance** — firing once per tick decouples a reaction's rate from reactant
+   abundance, so source-fed configs pile up with no equilibrium (`ARCHITECTURE.md:534`,
+   `config.toml:8-9`).
+2. **Termination** — it is the bound that keeps a self-feeding rule (`1 A → 2 A`) from
+   running away inside a tick (`README.md:205-209`).
 
-The two hard properties are *mobility* (it interacts) and *immortality* (the mass inflow
-guarantee survives the interaction).
+The original intent — *"pass through every particle, see its neighbours, apply the rules in
+order"* — is a different, **particle-centric** model. This change removes `max_firings`
+entirely and replaces the transform with a deterministic single pass over the tick-start
+particle set, where each particle is a reaction **center**, checked against the rules in
+order, and consumed by the **first rule that matches**.
 
-## 1. Feature overview
+The cost of that swap, stated up front, is two headline semantic changes:
 
-```toml
-[[sources]]
-particle = "#8CD925"
-x = 512.0
-y = 512.0
-rate = 2.0
-vx = 1.5        # NEW: initial velocity, world units per tick
-vy = -0.5       # NEW: default 0.0
+- **Exhaustive, not rate-limited.** Every particle that can seed a rule fires it once per
+  tick (bounded by the tick-start particle count `n₀`), instead of "at most `max_firings`
+  firings per rule". For a `1 A → 1 B` rule with 100 A's, one tick converts **all 100**.
+- **No same-tick feed-forward.** Products spawned this tick are **not** reaction centers
+  **and not** selectable as ingredients this tick. A chain `A → B → C` advances **one hop
+  per tick**, not all the way in one tick (`transform_result_feeds_later_rules_same_tick`
+  is rewritten, see §7).
+
+Both are direct consequences of the locked decisions below; they are the feature, not
+accidents.
+
+## 1. New semantics (locked decisions)
+
+1. **Snapshot.** `transform()` records `n₀ = particles.len()` at entry. Only particles
+   `[0..n₀)` are eligible to be reaction centers **and** eligible to be selected as
+   ingredients. Products appended during the pass (indices `≥ n₀`) are inert this tick —
+   they are neither centers nor partners — and participate starting next tick. This makes
+   termination structural: **at most `n₀` firings per tick**, no cap field needed.
+2. **Clique.** The existing mutual-distance condition is unchanged: every selected
+   ingredient must be within `rule.radius` of every other (`src/sim.rs:542-547`, pinned by
+   `transformation_quantity_requires_mutual_touch`). The center is the anchor; every
+   partner must be within `rule.radius` of the center *and* of every partner already
+   selected.
+3. **First match wins.** For a center, rules are tried in config order; the first rule
+   whose ingredients the center can seed a full clique for fires, consumes the center, and
+   the pass moves to the next center. A particle is consumed by at most one firing (a
+   consumed particle cannot also be consumed by a later rule).
+4. **Exhaustive, one pass.** Every non-source center `[0..n₀)` is visited exactly once in
+   id order (== `Vec` order). There is no per-rule or global firing count; the loop simply
+   runs to the end of the snapshot.
+
+Sources remain **immortal**: they are never centers and never selected as partners (the
+existing `is_source` rule is unchanged), so no rule can consume or delete a source.
+
+## 2. Algorithm
+
+Replace `Sim::transform` with:
+
+```rust
+fn transform(&mut self) {
+    if self.cfg.transformations.is_empty() { return; }
+    let n0 = self.particles.len();                    // snapshot
+    let x_size = self.cfg.x_size as f32;
+    let y_size = self.cfg.y_size as f32;
+
+    // dead[i] == true  => original particle i (i < n0) was consumed this tick.
+    self.dead.resize(n0, false); self.dead.fill(false);
+    // by_color[c] = ascending indices i (0..n0) of color c, reused across ticks.
+    rebuild_by_color(&mut self.by_color, &self.particles, n0);
+
+    for i in 0..n0 {
+        if self.dead[i] || self.particles[i].is_source { continue; }
+        let center_color = self.particles[i].color_index;
+        for &r in &self.rules_by_color[center_color as usize] {
+            let rule = &self.cfg.transformations[r];
+            if let Some(selected) = self.try_match(rule, i, x_size, y_size) {
+                self.fire(rule, selected, x_size, y_size);   // marks dead, appends products
+                break;                                       // first match wins
+            }
+        }
+    }
+
+    self.compact_dead(n0);                               // O(n) mark + compact (§2.4)
+}
 ```
 
-- `vx`/`vy` are the velocity **vector** (speed = `√(vx²+vy²)`, direction = `atan2(vy,
-  vx)`). They are used instead of a `speed`+`direction` form because computing `cos`/`sin`
-  at config-resolve time would put non-bit-stable f32 trig into the resolved config and
-  break the cross-machine determinism guarantee.
-- Both default to `0.0` (the source starts at rest — forces still move it). Any finite
-  value is valid (validation: finite, like `x`/`y`).
-- A source with `rate = 0` is just a mobile, indestructible particle of that color (a
-  "wanderer" that can't be eaten).
+`rules_by_color[c]` is precomputed once from the (static) config: the indices of every rule
+whose `ingredients` mention color `c`. The center loop only considers rules relevant to the
+center's color, skipping everything else in O(1) amortized. (For `R ≤ ~10` this is a pure
+micro-optimization; `rule.ingredients.iter().any(|ing| ing.color_index as u32 == center_color)`
+is an acceptable stand-in.)
 
-## 2. Design
+### 2.1 Seeded greedy match (`try_match`)
 
-### 2.1 Sources are particles
+Same greedy as today, but **anchored at the center**. `selected` order is fixed and part of
+the determinism tuple: **`selected = [center, partners in rule order]`**.
 
-`Sim::new` appends one `Particle { is_source: true, … }` per `[[sources]]` entry, **after**
-the `initial_counts` placement:
-
-- position: `wrap_pos(x, y)` (so an out-of-grid config position still lands on the torus);
-- velocity: the config `vx`/`vy` verbatim — **no Rng draw**, so the placement/emission/
-  recoil draw order is unchanged for every config (with or without sources);
-- id: next in sequence (sources are id-ordered after the initial particles, and stay that
-  way — removals only shift indices, never reorder).
-
-`Sim` keeps `source_indices: Vec<usize>` parallel to `cfg.sources`, pointing at each
-source's live index (sources are never removed; a `transform` removal only decrements the
-source indices `> s`, preserving ascending order).
-
-### 2.2 Tick behavior
-
-- **emit** — step 1 of the tick: each source emits from `particles[source_indices[i]]`'s
-  *current* position (i.e. where the previous tick's integrate/wrap/collide left it),
-  then spawns at `floor(acc)` with the usual random velocity. Rate/accumulator semantics
-  are unchanged.
-- **forces / integrate / wrap / collide** — the source is in the particle array, so all
-  four steps treat it identically to any particle (no special cases in the hot loops; the
-  pair order and chunking are untouched).
-- **transform** — the greedy match skips `is_source` particles (`if p.is_source {
-  return None; }`). Products, recoil, and blast still apply to/against mortals; the blast
-  may *kick* a source (it's a particle — it interacts) but never select it for
-  consumption. `source_indices` is fixed up after each removal.
-
-### 2.3 Recording / render
-
-`push_frame` snapshots `particles()` in id order — sources are recorded and drawn exactly
-like particles of their color (the counts overlay includes them). No format change.
-
-## 3. Generator (`gen`)
-
-`src/generate.rs` now gives each generated source a random drift velocity
-`vx, vy ∈ [-5, 5]`, so generated worlds aren't anchored. G1/G2 are graph properties of
-the transformations — unaffected by source mobility (a source of color *c* emits *c*,
-which the backbone still routes/deaths as before; the source itself is immortal, so
-extinction still holds for the *mortal* population).
-
-**Follow-up — no single-particle transformations.** Generated chemistry has no
-`1 → …` rules: every transformation consumes **2..=5 ingredient particles** (same color
-allowed, e.g. `2× red`; smaller more probable via `pick_small`'s linear-decay weights)
-and produces **0 (death, ~1/4 of extras) or 1..=10 particles** (smaller more probable).
-The backbone was redesigned to honor this while keeping G1/G2 exact, by using the root
-source as a universal catalyst (sources emit forever, so `s_0` particles are always
-available):
-
-```
-{s_0, s_0}      -> {n_0}
-{n_i, s_0}      -> {n_{i+1}}        for i in 0..M-1
-{n_{M-1}, s_0}  -> ∅                (death)
-{s_j, s_0}      -> {n_0}            for each non-root source j
+```rust
+fn try_match(&self, rule, center, x_size, y_size) -> Option<Vec<usize>> {
+    let mut selected = vec![center];
+    let mut center_used = false;
+    for ing in &rule.ingredients {
+        for _ in 0..ing.quantity {
+            if !center_used && ing.color_index as u32 == self.particles[center].color_index {
+                center_used = true;                 // the center itself fills its first slot
+                continue;
+            }
+            // First (ascending index) non-dead, non-source particle of this color
+            // within rule.radius of every particle already selected — or fail.
+            let Some(j) = self.first_partner(ing.color_index as usize, &selected, rule, x_size, y_size) else {
+                return None;
+            };
+            selected.push(j);
+        }
+    }
+    Some(selected)
+}
 ```
 
-G1: `n_0` derivable from two root particles; `n_{i+1}` from `n_i` + the always-derivable
-root source. G2: `n_{M-1}` and `s_0` extinguishable via the death rule; by backward
-induction every `n_i` and every source is extinguishable (each is an ingredient of a rule
-whose products are extinguishable). Extras split their totals with `split_particles`
-(total 2..=5 / 0-or-1..=10 into a skewed-random number of distinct-color entries, each
-quantity ≥ 1). The contract is enforced by `no_single_particle_rules` inside `generate`
-and pinned by the grid + statistical tests.
+- `first_partner` scans `by_color[color]` in ascending order and returns the first index
+  `j` with `!dead[j]`, `!particles[j].is_source`, `!selected.contains(&j)`, and
+  `wrap_delta²(particles[j] − particles[s]) ≤ rule.radius²` for every `s ∈ selected`.
+  This is bit-for-bit the "first unselected particle of that color within radius of every
+  selected" greedy of today, restricted to the snapshot and filtered by color.
+- The center fills the **first** ingredient slot whose color matches it; remaining copies of
+  that color (and all other ingredients) come from partners in rule order. `selected[0]` is
+  always the center, so the toroidal centroid's reference point is the center.
 
-## 4. Determinism
+### 2.2 Fire (`fire`)
 
-- Sources draw **no** Rng (velocity is config, not sampled) → the Rng draw order is
-  byte-identical to before for every config.
-- For configs **without** sources: zero new particles, zero new pairs → bit-identical
-  output (all source-free tests and workloads unchanged).
-- For configs **with** sources: one more particle per source + it participates in forces/
-  collisions → every trajectory shifts. This is a deliberate one-time output change:
-  the `workers_1_is_bit_identical_to_prerefactor` golden (whose config has one source)
-  was **re-captured** from the post-feature tree and its provenance comment updated.
+Unchanged from today's body (`src/sim.rs:564-730`), except removal is deferred:
 
-## 5. Code changes
+- Compute the toroidal centroid relative to `selected[0]` (the center).
+- Compute mass-weighted momentum `P` in `selected` order and `M_out`.
+- **Mark dead, don't remove**: for each `s ∈ selected`, `dead[s] = true` (all `s < n₀`,
+  because partners are snapshot-only and the center is an original). Products are appended
+  at the end as today (`id: self.next_id`, increments).
+- Death branch (`rule.products.is_empty()`): mark dead, spawn nothing, no `Rng`.
+- Momentum mechanism 1 (`v_share = P / M_out`), recoil (mechanism 2, one `Rng` draw per
+  firing), and blast (mechanism 3, no `Rng`) are copied verbatim.
 
-| File | Change |
-|---|---|
-| `src/config.rs` | `RawSource` + `Source` gain `vx`/`vy` (`#[serde(default)]` → `0.0`); resolve validates them finite; `Display` shows ` v (vx, vy)` when non-zero. |
-| `src/sim.rs` | `Particle.is_source: bool`; `Sim.source_indices`; `Sim::new` appends source particles (wrapped, config velocity, no Rng); `emit` spawns from the source's live position; `transform` skips sources in selection + fixes up `source_indices`; product spawns `is_source: false`. |
-| `src/generate.rs` | Sources get random `vx`/`vy ∈ [-5, 5]`; backbone rewritten to ≥ 2-ingredient catalyst rules; extras use `pick_small` + `split_particles` (2..=5 in, 0-or-1..=10 out); `no_single_particle_rules` self-check in `generate`. |
-| docs | README (`[[sources]]` schema + semantics; generator shape rule), AGENTS.md (gotchas + validation), ARCHITECTURE.md (§3 struct, §5 emit, two decision-log rows), plan.md. |
+### 2.3 `by_color` (per-color index lists)
 
-## 6. Tests
+A `Vec<Vec<u32>>` on `Sim` (like the two `SpatialHash`es), reused across ticks. Rebuild =
+one pass over `[0..n₀)`: `by_color[p.color_index].push(i)`. Filled in ascending index
+order, so `first_partner`'s scan reproduces today's ascending-index greedy exactly. This
+makes a partner search `O(|by_color[c]|)` instead of `O(n)` and is the only performance
+structure the pass needs; the snapshot means there are **no stale-index** problems (products
+are never in `by_color`, and dead entries are skipped by the `dead[]` check).
 
-- `source_becomes_a_particle_with_config_velocity` — placement, color, velocity, id, flag.
-- `multiple_sources_each_get_an_immortal_particle` — one particle per source, indices.
-- `source_particle_is_pushed_by_forces` — the source accelerates under attraction.
-- `source_moves_with_config_velocity_and_emits_from_where_it_is` — `dt=1, vx=10` → source
-  moves +10/tick and each tick's emission spawns at the source's then-position.
-- `transform_never_consumes_sources` — a `max_firings = 10` death rule with only two
-  mortal reds next to the red source: the rule exhausts the mortals and *would* eat the
-  source on firing #3 without the skip; the source must survive.
-- `source_velocities_are_not_part_of_the_rng_stream` — a config with a source has the same
-  initial-placement draws as the same config without it.
-- `emission_*` tests updated for the +1 source particle; `workers_1_is_bit_identical_to_
-  prerefactor` golden re-captured; config.rs `source_velocity_defaults_and_parses` +
-  round-trip/serialization of `vx`/`vy` + non-finite rejection.
-- Generator follow-up: `no_single_particle_transformations_across_grid` (every rule on the
-  (N, S) grid consumes ≥ 2 particles), `smaller_counts_are_more_probable` (deterministic
-  statistical check: 2-in ≫ 5-in, 1-out ≫ 10-out), `pick_small_prefers_small_values`,
-  and the strengthened `single_source_minimal_world_is_a_chain` /
-  `all_sources_edge_case_is_death_only` (2-ingredient catalyst shapes).
+A transform spatial hash with a point query (`for_each_neighbor`) is explicitly **not**
+needed for this feature; add it only if profiling at 100k+ particles shows transform hot,
+and pin its candidate order like `spatial_hash_rebuild_matches_fresh_build`.
 
-## 7. Verification
+### 2.4 Compaction + source-index fixup (`compact_dead`)
 
-- `cargo fmt --check`, `cargo clippy --all-targets` → clean; full suite green in debug and
-  release (146 lib + 18 bin tests); wasm lib builds.
-- `gen` output includes source `vx`/`vy`; `config.toml` runs headless end-to-end.
-- **Census (config.toml, seed 42, 6000 ticks, release):** the source color `#8cd925`
-  stays at **1001 (1000 initial + 1 immortal source) for every frame** — emissions are
-  fully consumed by the chemistry while the source itself persists; zero non-finite
-  positions across all 6000 frames (~43M particles):
+Do not `Vec::remove` per firing (exhaustive death makes that `O(n²)`). Mark-and-compact once
+in `O(n)`:
 
-| tick | total | `#8cd925` | `#61b778` | `#209e20` | `#afde76` | `#ae10af` | `#9d1997` | `#dc7394` |
-|---|---|---|---|---|---|---|---|---|
-| 0 | 7001 | 1001 | 1000 | 1000 | 1000 | 1000 | 1000 | 1000 |
-| 2000 | 7150 | 1001 | 1000 | 1469 | 1000 | 449 | 360 | 1871 |
-| 4000 | 8974 | 1001 | 1000 | 3389 | 1000 | 201 | 168 | 2215 |
-| 6000 | 10134 | 1001 | 1000 | 4494 | 1000 | 178 | 278 | 2183 |
+```rust
+fn compact_dead(&mut self, n0: usize) {
+    // shift[i] = number of dead originals strictly before i.
+    let mut acc = 0u32;
+    for i in 0..n0 {
+        let d = self.dead[i];
+        // store shift inline: reuse dead as a running removed-count? Keep it simple:
+        // (production uses a small Vec<u32> or an in-place prefix on a temp buffer.)
+        acc += d as u32;
+    }
+    // new source index = old index - (# dead before it); sources are never dead.
+    // Implement as: recompute each source's new index while compacting, or prefix-sum.
+    let mut shift = vec![0u32; n0];
+    let mut run = 0u32;
+    for i in 0..n0 { shift[i] = run; if self.dead[i] { run += 1; } }
+    for si in &mut self.source_indices { *si -= shift[*si] as usize; }
+    // keep originals with !dead, then every product (indices >= n0, all alive).
+    self.particles = std::mem::take(&mut self.particles)
+        .into_iter().enumerate()
+        .filter(|(i, _)| *i >= n0 || !self.dead[*i])
+        .map(|(_, p)| p).collect();
+}
+```
 
-(+3133 net growth over 6000 ticks; the pre-feature census was +406 — the drifting source
-visibly changes the open-world dynamics, which is the point of the feature.)
+Ordering guarantee: originals are kept in ascending index order (id order), and products are
+appended after them in spawn order, so the result stays in **stable id order** (ids only
+increase) — the repo's non-negotiable. Sources are never dead and never products, so
+`shift[si]` is exact and `source_indices` stays ascending.
 
-## 8. Acceptance criteria
+## 3. Config changes (`src/config.rs`)
 
-- `vx`/`vy` parse, default to `0.0`, and serialize round-trip.
-- A source is a particle: it has an id, a color, a velocity, and it moves under forces.
-- No transformation can consume or delete a source (unit-tested; census confirms the
-  source color never drops below initial + 1 over 6000 ticks).
-- Source-free configs are bit-identical (no golden change); the source-using golden is
-  re-captured and passing in debug and release.
-- `gen --colors` is capped at 65536 (the recording palette limit) — rejected up front
-  instead of generating a file that fails `Config::resolve` (or never terminating the
-  distinct-color draw past 0xFFFFFF).
-- `gen --out -` writes **pure TOML to stdout** (the summary line goes to stderr), so the
-  output pipes straight into a file.
-- Full test suite green (148 lib + 18 bin, debug and release); docs updated.
+Remove the `max_firings` knob end to end (a breaking TOML change, like the old
+`result`/`particles` keys — `deny_unknown_fields` will now reject `max_firings`):
 
-## Review
+- `RawTransformation.max_firings` (`#[serde(default = "default_max_firings")]`, `src/config.rs:198-199`)
+  — delete, and delete `default_max_firings()` (`:239`).
+- `Transformation.max_firings` (`:331`) — delete.
+- `resolve`: delete the `max_firings < 1` rejection (`:591-594`) and the `max_firings: t.max_firings`
+  fill (`:603`).
+- `Display`: delete the `[max_firings N]` suffix (`:737-738`); keep the death display.
+- Update the `Transformation` doc comment (`:320-322`) to describe the new per-center,
+  first-match, snapshot semantics.
 
-A review sub-agent audited both features (mobile sources + no-single-particle generator)
-adversarially and approved with nits; all three findings were fixed:
-1. `gen --out -` corrupted piped output with the trailing summary line → summary now goes
-   to stderr.
-2. `--colors` was unbounded (infinite loop past 0xFFFFFF, slow-then-clean error past
-   65536) → capped at 65536 in `generate` and the prompt.
-3. Missing unit tests → added `source_indices_fixup_with_multiple_sources_after_removals`
-   and `blast_can_kick_a_source_but_not_consume_it`.
+`Transformation` literals constructed directly in tests (config.rs ~`:1841`, `:1936`,
+`:1960`, `:1996`) drop the `max_firings` field.
+
+## 4. Generator changes (`src/generate.rs`)
+
+- Delete the three `max_firings: rng.random_range(1..=10u32)` draws (`:484`, `:571`, `:598`).
+  This **removes three draws** from `build_raw`'s fixed order, so generated configs change
+  for a given seed (an accepted consequence; the per-seed byte-identity tests re-capture,
+  §7).
+- Everything else (backbone chain, G1/G2/G3, `no_single_particle_rules`, the `friction = 0.0`
+  constant, mass-decreasing extras) is untouched. Note: with no cap, generated chemistry is
+  now exhaustive — the "balance is out of scope" caveat gets sharper, but the guarantee that
+  `gen` never writes an invalid config is unchanged.
+
+## 5. Config artifacts
+
+`deny_unknown_fields` means any committed TOML that still carries `max_firings` stops parsing
+after this change. Clean these (the demo configs `example.toml`, `perf.toml`, `collide.toml`,
+`emit_transform.toml` already omit it and need nothing):
+
+- `config.toml` — delete every `max_firings = …` line (`:72`, `:77`, `:82`, `:94`, `:106`,
+  `:114`, `:121`) and rewrite the `:8-9` comment (no longer "rate tracks abundance"; the new
+  behavior is exhaustive one-hop-per-tick). **The food chain's behavior changes
+  substantially** (all of one stage converts per tick; no per-stage mix) — expect to retune
+  rates/radii or accept the new dynamics as the demo.
+- `generated.toml`, `cool/cool1.toml` — strip the `max_firings = …` lines (or regenerate with
+  the updated `gen`); they must parse after the change.
+
+## 6. Determinism & the golden
+
+- **Firing order** is fixed: centers in id order (`0..n₀`) × rules in config order. Per
+  firing, `selected = [center, partners in rule order]` — the centroid reference and the
+  momentum summation order. This is the new determinism tuple for transform.
+- **`Rng` draw order** (unchanged placement → emit → transform-recoil; transform is still
+  tick step 6, after `emit`): recoil draws one `random_direction` per firing of a
+  multi-product rule with `release_speed > 0`, now in the new firing order, and the **number**
+  of firings changes (exhaustive vs capped). Configs whose rules all have `release_speed == 0`
+  draw no transform `Rng`; only their particle state changes.
+- **Golden re-capture required.** `workers_1_is_bit_identical_to_prerefactor` uses a
+  `red → green` (`1 → 1`) transform (`src/sim.rs:3238`): under exhaustive semantics that rule
+  now fires for every red each tick instead of once, so the 10-tick state shifts
+  substantially (even though `release_speed = 0` keeps the `Rng` sequence unchanged).
+  Re-capture the constant from the new tree and append a provenance sentence: *"the
+  particle-centric snapshot transform removed `max_firings`; the `red → green` rule is now
+  exhaustive (fires per red center per tick), so every trajectory shifted."*
+- **Recording format unchanged** — `PTS1`/`VERSION` stays `1` (no layout change; the format
+  stores no rules).
+- `workers`/force/collide determinism is untouched (transform is serial, per-particle; the
+  force and collision hashes are unrelated).
+
+## 7. Tests
+
+**config.rs**
+- Remove `max_firings_defaults_to_one` (`:1601`), `max_firings_explicit_value_parses_and_zero_is_rejected`
+  (`:1619`); rewrite `display_shows_max_firings_and_death` (`:1657`) to drop the
+  `max_firings` half and keep only the death-display half.
+- Add `max_firings_key_is_rejected` — a TOML with `max_firings = 2` fails to parse
+  (`deny_unknown_fields`), documenting the breaking change.
+- Update `Transformation` literals in the resolve/serialize tests to omit the field.
+
+**sim.rs**
+- Rewrite `transform_result_feeds_later_rules_same_tick` (`:2346`) → `transform_chain_advances_one_hop_per_tick`:
+  `A → B`, `B → C`, one A → after tick 1 there is one B, after tick 2 one C (pins the
+  snapshot's no-same-tick-feed-forward).
+- Rewrite `max_firings_defaults_to_single_firing` (`:2836`), `max_firings_fires_up_to_cap`
+  (`:2859`), `max_firings_stops_early_on_no_match` (`:2878`), `max_firings_within_rule_feed_forward`
+  (`:2897`) → remove; replace with:
+  - `every_matching_center_fires_once` — 3 A's, `A → B`: one tick yields 3 B's (exhaustive).
+  - `first_matching_rule_wins` — two rules `A → B` and `A → C`: an A center fires the first
+    (produces B), the second rule never consumes it.
+  - `self_feeding_rule_grows_across_ticks` — `1 A → 2 A` with one A: tick 1 → 2 A, tick 2 →
+    4 A (bounded per tick; no in-tick runaway).
+  - `snapshot_products_are_not_partners_same_tick` — rule 1 `A → B`, rule 2 `B + C → D` with
+    a tick-start C and **no** tick-start B: rule 2 fires **only** if a tick-start B exists;
+    the B produced by rule 1 this tick is not selectable as rule 2's partner.
+- Rewrite `death_rule_max_firings_removes_at_most_cap_per_tick` (`:2975`) →
+  `death_rule_removes_every_matching_particle_per_tick` — five A's, death rule: all five
+  consumed in one tick.
+- Rewrite `max_firings_momentum_conserved_with_unequal_masses` (`:2511`) →
+  `exhaustive_firings_momentum_conserved_with_unequal_masses` — each (per-center) firing
+  conserves mass-weighted momentum independently.
+- Rewrite `max_firings_multi_firing_is_deterministic` (`:2994`) →
+  `particle_centric_transform_is_deterministic` — source-fed config, two same-seed runs,
+  byte-identical state across ticks (exercises the varying-firing-count path).
+- Update `transform_never_consumes_sources` (`:1694`) and
+  `source_indices_fixup_with_multiple_sources_after_removals` (`:1720`) — drop the
+  `max_firings = 10` line; their assertions (sources survive; indices shift to `[0]` /
+  `[0, 1]`) still hold under exhaustive death, now also exercising `compact_dead`'s
+  source fixup directly.
+- Add `compact_dead_preserves_id_order` — a mix of consumed originals, surviving originals,
+  and products: the final `Vec` is strictly in id order.
+- Re-capture `workers_1_is_bit_identical_to_prerefactor` (§6).
+- Audit the remaining transform tests (`transformation_consumes_and_spawns`,
+  `transformation_requires_mutual_touch`, centroid/momentum/recoil/blast tests): they call
+  `transform()` directly with one-shot setups, so most pass unchanged; fix any whose setup
+  assumed "one firing per rule" rather than "one firing per center".
+
+**generate.rs**
+- Re-capture the per-seed byte-identity tests (draw order changed — three draws removed).
+
+## 8. Docs
+
+- **README.md** — remove `max_firings` from the schema table (`:158`) and rewrite the
+  "`max_firings`" section (`:192-209`) into a "reaction semantics" description: each particle
+  is a center, first matching rule wins, products are inert until next tick (chains advance
+  one hop/tick), rules are exhaustive; keep the self-feeding foot-gun note but reframe it as
+  cross-tick growth. Update the tick-order list (`:338`).
+- **ARCHITECTURE.md** — §3 struct (`:85`), §4 validation (`:158`), §5 transform
+  (`:260-276`), the determinism chain (`:332-343`), the "one-time change" prose (`:386-389`),
+  and the decision-log rows for reaction rate / death (`:534-535`): replace `max_firings`
+  with the snapshot + center + first-match model.
+- **AGENTS.md** — the transform gotcha (`:247-257`), the validation note (`:160`), the schema
+  note (`:217-222`), and the `Rng` draw-order note (`:79`): drop `max_firings`, document the
+  new firing order (center id × rule order) and the "products inert this tick" rule.
+
+## 9. Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets` clean; full suite green in debug + release;
+  wasm lib builds.
+- `config.toml` (after stripping `max_firings`) runs headless without error and shows the new
+  exhaustive one-hop-per-tick dynamics (spot-check visually in the live window).
+- `cargo run -- gen … --seed 42` re-parses and still satisfies G1/G2/G3 (self-checked in
+  `generate`); generated TOML contains no `max_firings`.
+- Re-capture the golden, then re-run `cargo test --release` to confirm it pins.
+- Grep the tree for `max_firings` — zero remaining occurrences in `src/`, configs, and docs.
+
+## 10. Acceptance criteria
+
+- `max_firings` is gone from schema, validation, `Display`, the generator, every config, and
+  every doc; a TOML that still sets it is rejected.
+- `transform()` is a single deterministic pass: centers in id order, first matching rule wins,
+  clique-verified, at most `n₀` firings/tick, products inert until next tick.
+- Exhaustive, one-hop-per-tick semantics are pinned by tests (chain, self-feed, first-match,
+  snapshot-partner exclusion, exhaustive death).
+- Sources stay immortal and `source_indices` stay correct after compaction; id order is
+  preserved.
+- Golden re-captured and green in debug + release; recording format/`VERSION` unchanged.
+
+## 11. Non-goals / risks
+
+- **A tunable reaction *rate* is gone.** Exhaustive is the opposite extreme of
+  `max_firings = 1`. If a per-tick rate is wanted later, add a **global** firing budget (one
+  knob) — not per-rule `max_firings`. Explicitly out of scope here.
+- **Chains slow down** to one hop per tick; `config.toml`'s food chain and any config that
+  leaned on within-tick feed-forward will behave differently and may need retuning.
+- **Self-feeding rules now grow across ticks** (still bounded per tick, deterministic) —
+  `1 A → 2 A` doubles the population each tick. The foot-gun moves from "within a tick" to
+  "across ticks"; document it, don't cap it.
+- **Transform is serial** and now does up to `n₀` firings/tick; if profiling shows it hot, the
+  mitigation is the per-color lists (already in the design) or a later transform spatial hash
+  (§2.3) — not threading the mutation.
+- Momentum, recoil/blast, death, mass weighting, and the `Rng` mechanics (placement/emit/
+  recoil) are all unchanged in *semantics*; only the firing order and count change.

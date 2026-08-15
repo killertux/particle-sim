@@ -241,7 +241,10 @@ impl Sim {
     }
 
     /// Tick step 2 — forces: sum pairwise attraction/repulsion via the spatial
-    /// hash and update velocities (`v += force * dt`).
+    /// hash and update velocities (`v += (F/m)·dt` — Newton's second law, so
+    /// heavier particles are pushed less and the equal-and-opposite pair force
+    /// conserves momentum exactly: `Δp_i = m_i·(F/m_i)·dt = F·dt` and
+    /// `Δp_j = -F·dt`).
     ///
     /// The outer index range `[0, n)` is split into `workers` contiguous
     /// chunks; chunk `k` owns particles `i ∈ [lo_k, hi_k)` and writes into its
@@ -253,6 +256,9 @@ impl Sim {
     /// `k` order (`accs[0] += accs[1] += …`), then velocities update. The only
     /// order-sensitive operation is that serial fold, so the result depends on
     /// `workers` but never on thread count or scheduling (ARCHITECTURE.md §7).
+    /// The mass division happens once per particle **after** the fold, so
+    /// chunking is untouched by the mass feature. `m = 1.0` is bit-identical
+    /// to today: `x / 1.0 == x` exactly in IEEE f32.
     fn forces(&mut self) {
         let n = self.particles.len();
         if n < 2 {
@@ -323,12 +329,27 @@ impl Sim {
             }
         }
 
+        // Velocity update: `a = F/m` (Newton's second law). The mass is a
+        // per-particle scalar from the color's config mass; `m = 1.0` makes
+        // `ax / m * dt == ax * dt` exactly (IEEE), so the mass feature is a
+        // no-op for unit-mass configs. Divide first (`ax / m * dt`) — the
+        // chosen, documented order; f32 division/multiplication are
+        // IEEE-deterministic. Borrowing `cfg.masses` and mutating `particles`
+        // are disjoint field borrows.
+        let masses = &self.cfg.masses;
         self.particles
             .par_iter_mut()
             .zip(first.par_iter())
             .for_each(|(p, &(ax, ay))| {
-                p.vx += ax * dt;
-                p.vy += ay * dt;
+                let m = masses[p.color_index as usize];
+                // Defensive (debug builds only; compiled out in release):
+                // `Config` fields are public, so a directly-constructed config
+                // could carry a non-positive/non-finite mass (`resolve`
+                // rejects those, `Sim::new` clamps only `workers`). `F/m` with
+                // `m == 0` or NaN would poison velocities with inf/NaN.
+                debug_assert!(m > 0.0 && m.is_finite(), "mass must be > 0 and finite");
+                p.vx += ax / m * dt;
+                p.vy += ay / m * dt;
             });
     }
 
@@ -456,15 +477,24 @@ impl Sim {
     /// (within-rule feed-forward) and to later rules.
     ///
     /// Each firing is **momentum-conserving and (optionally) exothermic**
-    /// (plan.md §1): the products spawn with `v_share = P / n_products` where
-    /// `P` is the consumed particles' total momentum summed in `selected`
-    /// order — so a fusion carries the reactants' momentum and a decay splits
-    /// it evenly. `release_speed > 0` then adds energy: multi-product rules
-    /// recoil the first two products `± release_speed·û` along a random axis
-    /// (one `Rng` draw per firing — part of the determinism tuple, after
-    /// `emit`'s draws), and single-product rules kick the product and the
-    /// lowest-index neighbor within `blast_radius` apart along the geometric
-    /// axis (no `Rng` draw).
+    /// (plan.md "Mass (weight) + momentum" §2.3): momentum is `p = m·v` with
+    /// per-color masses from the config. The products spawn with
+    /// `v_share = P / M_out` where `P` is the consumed particles'
+    /// **mass-weighted** momentum summed in `selected` order and `M_out` is the
+    /// products' total mass — i.e. the reactants' center-of-mass velocity, so
+    /// total output momentum `= v_share · M_out = P` mathematically (in f32,
+    /// to within rounding of the per-product `m_j · v_share` terms; exact when
+    /// every mass is 1) for every firing
+    /// (a fusion carries the reactants' momentum, a decay splits it by mass).
+    /// `release_speed > 0` then adds **equal-and-opposite momentum impulses**
+    /// of magnitude `I` (so they conserve momentum under unequal masses, and
+    /// are bit-identical to the old velocity kicks when every mass is 1):
+    /// multi-product rules recoil the first two products
+    /// `Δv = ± I·û/m` along a random axis (one `Rng` draw per firing — part
+    /// of the determinism tuple, after `emit`'s draws), and single-product
+    /// rules blast the product and the lowest-index neighbor within
+    /// `blast_radius` apart along the geometric axis (`Δv = -I·û/m_a` and
+    /// `+I·û/m_j`; no `Rng` draw).
     ///
     /// A rule with **empty `products` is death**: the matched ingredients
     /// vanish and nothing is spawned (their momentum is discarded — the mass
@@ -550,17 +580,30 @@ impl Sim {
                 let cy = wrap_pos(p0y + sy / count, y_size);
 
                 // Mechanism 1 — momentum-conserving product velocity: the
-                // consumed particles' total momentum `P`, summed in `selected`
-                // order, is split evenly over the products
-                // (`v_share = P / n_products`), so `n_products · v_share == P`
-                // exactly and no COM drift is introduced. No `Rng` draw.
+                // consumed particles' **mass-weighted** total momentum `P`
+                // (momentum = m·v, summed in `selected` order) is shared over
+                // the products via `v_share = P / M_out` where `M_out` is the
+                // products' total mass — the reactants' center-of-mass
+                // velocity, so `Σ m_j·v_share = M_out · v_share = P`
+                // mathematically (in f32, to within rounding of the per-product
+                // `m_j · v_share` terms; exact when every mass is 1) and no COM
+                // drift is introduced. No `Rng` draw. `M_out > 0`
+                // for every non-death rule (masses are `> 0` and each product
+                // `quantity >= 1`); the death branch continues before the
+                // division. `masses` borrows `cfg`, disjoint from `particles`.
+                let masses = &self.cfg.masses;
                 let mut px = 0.0f32;
                 let mut py = 0.0f32;
                 for &s in &selected {
-                    px += self.particles[s].vx;
-                    py += self.particles[s].vy;
+                    let m = masses[self.particles[s].color_index as usize];
+                    px += m * self.particles[s].vx;
+                    py += m * self.particles[s].vy;
                 }
-                let n_products: f32 = rule.products.iter().map(|p| p.quantity as f32).sum();
+                let m_out: f32 = rule
+                    .products
+                    .iter()
+                    .map(|p| masses[p.color_index] * p.quantity as f32)
+                    .sum();
 
                 // Remove consumed particles (descending so indices stay valid).
                 // Sources are never selected, so no removed index can equal a
@@ -577,16 +620,19 @@ impl Sim {
                     }
                 }
 
-                if n_products == 0.0 {
+                if rule.products.is_empty() {
                     // Death (empty `products`): the ingredients vanish and
                     // nothing is spawned. Their momentum is discarded — this is
                     // the intended mass/energy sink. No `v_share`, no recoil,
                     // no blast, and **no `Rng` draw** (`release_speed` /
                     // `blast_radius` are ignored for empty-product rules).
+                    // (Checked structurally rather than via `m_out == 0.0`, so
+                    // a future rule with zero-mass products can't be
+                    // misread as death.)
                     continue;
                 }
-                let v_share_x = px / n_products;
-                let v_share_y = py / n_products;
+                let v_share_x = px / m_out;
+                let v_share_y = py / m_out;
 
                 // Spawn the products in rule order; record the first two
                 // spawned indices for the recoil below (product[0] /
@@ -619,23 +665,34 @@ impl Sim {
                 {
                     match second_idx {
                         // Mechanism 2 — recoil (multi-product): the first two
-                        // products fly apart along a random unit axis, `±
-                        // release_speed·û`. Net impulse 0; one `Rng` draw per
-                        // firing (the rejection loop inside `random_direction`
-                        // consumes a variable number of samples).
+                        // products fly apart along a random unit axis with
+                        // **equal-and-opposite momentum impulses** of magnitude
+                        // `I = release_speed`: `Δv_a = +I·û/m_a`,
+                        // `Δv_b = -I·û/m_b`, so the net momentum change
+                        // `m_a·Δv_a + m_b·Δv_b = 0`. With `m == 1` this is the
+                        // exact old velocity kick (`I·û/1 == I·û`). One `Rng`
+                        // draw per firing (the rejection loop inside
+                        // `random_direction` consumes a variable number of
+                        // samples).
                         Some(b) => {
                             let (ux, uy) = random_direction(&mut self.rng);
-                            self.particles[a].vx += rule.release_speed * ux;
-                            self.particles[a].vy += rule.release_speed * uy;
-                            self.particles[b].vx -= rule.release_speed * ux;
-                            self.particles[b].vy -= rule.release_speed * uy;
+                            let ma = masses[self.particles[a].color_index as usize];
+                            let mb = masses[self.particles[b].color_index as usize];
+                            self.particles[a].vx += rule.release_speed * ux / ma;
+                            self.particles[a].vy += rule.release_speed * uy / ma;
+                            self.particles[b].vx -= rule.release_speed * ux / mb;
+                            self.particles[b].vy -= rule.release_speed * uy / mb;
                         }
                         // Mechanism 3 — blast (single product): push the
                         // product and the lowest-index neighbor within
-                        // `blast_radius` apart along the geometric axis (no
-                        // `Rng` draw). With no in-range neighbor (or
-                        // `blast_radius == 0`) the energy is lost: no kick,
-                        // no draw.
+                        // `blast_radius` apart along the geometric axis with
+                        // equal-and-opposite impulses `Δv_a = -I·û/m_a`,
+                        // `Δv_j = +I·û/m_j` (the neighbor is a pre-existing
+                        // particle, not a product; the whole-system momentum is
+                        // conserved because the impulse is internal and
+                        // equal-and-opposite; no `Rng` draw). With no in-range
+                        // neighbor (or `blast_radius == 0`) the energy is lost:
+                        // no kick, no draw.
                         None => {
                             if rule.blast_radius > 0.0 {
                                 let br2 = rule.blast_radius * rule.blast_radius;
@@ -660,10 +717,12 @@ impl Sim {
                                     let dy = wrap_delta(self.particles[j].y - cy, y_size);
                                     let inv = 1.0 / (dx * dx + dy * dy).sqrt();
                                     let (ux, uy) = (dx * inv, dy * inv);
-                                    self.particles[a].vx -= rule.release_speed * ux;
-                                    self.particles[a].vy -= rule.release_speed * uy;
-                                    self.particles[j].vx += rule.release_speed * ux;
-                                    self.particles[j].vy += rule.release_speed * uy;
+                                    let ma = masses[self.particles[a].color_index as usize];
+                                    let mj = masses[self.particles[j].color_index as usize];
+                                    self.particles[a].vx -= rule.release_speed * ux / ma;
+                                    self.particles[a].vy -= rule.release_speed * uy / ma;
+                                    self.particles[j].vx += rule.release_speed * ux / mj;
+                                    self.particles[j].vy += rule.release_speed * uy / mj;
                                 }
                             }
                         }
@@ -1427,6 +1486,42 @@ mod tests {
         assert_eq!(sim1.particles[0].vx, 0.0);
     }
 
+    #[test]
+    fn force_applies_mass_scaled_inertia() {
+        // Newton's second law in the force step: `a = F/m`, so a heavier
+        // particle is pushed less. A red (m = 2) + green (m = 1) attracting
+        // pair at rest in the tent region: both feel the same |F|, so after
+        // one tick the light particle's speed is exactly twice the heavy's,
+        // and the mass-weighted momentum stays zero (equal-and-opposite
+        // impulses: `m_h·(F/m_h)·dt = F·dt`, `m_l·(F/m_l)·dt = -F·dt`).
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ndt = 1.0\nfriction = 0.0\nrepel = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\nmass = 2.0\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 1\n\n\
+             [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 1.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0; // red, heavy
+        sim.particles[0].y = 50.0;
+        sim.particles[1].x = 40.0; // green, light (distance 30: tent region)
+        sim.particles[1].y = 50.0;
+        sim.tick();
+        let (h, l) = (&sim.particles[0], &sim.particles[1]);
+        let speed_h = (h.vx * h.vx + h.vy * h.vy).sqrt();
+        let speed_l = (l.vx * l.vx + l.vy * l.vy).sqrt();
+        assert!(speed_l > speed_h, "light {speed_l} vs heavy {speed_h}");
+        assert!(
+            (speed_l - 2.0 * speed_h).abs() < 1e-4,
+            "light must be pushed twice as hard: {speed_l} vs {speed_h}"
+        );
+        // Mass-weighted momentum ~ 0 (exact for a single pair; tolerance guards
+        // against future drift of the accumulated-force rounding).
+        let p = 2.0 * h.vx + 1.0 * l.vx;
+        let p_y = 2.0 * h.vy + 1.0 * l.vy;
+        assert!(p.abs() < 1e-4, "x momentum {p}");
+        assert!(p_y.abs() < 1e-4, "y momentum {p_y}");
+    }
+
     // --- random initial / emitted velocities (initial_speed) ----------------
 
     #[test]
@@ -1851,6 +1946,51 @@ mod tests {
             b.tick();
         }
         assert_ne!(snapshot(&a), snapshot(&b));
+    }
+
+    #[test]
+    fn mass_one_is_bit_identical_to_omitted() {
+        // The mass feature must be a no-op when every mass is 1.0: `a = F/1 =
+        // F` exactly (IEEE), `v_share = P/1 = P/n` and `Δv = I·û/1 = I·û` are
+        // the old formulas — so a config that spells out `mass = 1.0` on every
+        // color produces byte-identical state to the same config omitting it,
+        // across a few ticks (forces, transforms with recoil, sources).
+        let base = "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\ncount = 8\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\ncount = 8\n\n\
+                    [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\n\n\
+                    [[particles-attraction]]\nparticle_a = \"#ff0000\"\nparticle_b = \"#00ff00\"\nattraction = 0.8\n\n\
+                    [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 2 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\nrelease_speed = 4.0\n";
+        let omitted = base.to_string();
+        // Spell out `mass = 1.0` on every color (including the zero-count blue
+        // product color, so the resolved masses vectors are identical).
+        let spelled = base
+            .replace(
+                "color = \"#ff0000\"\ncount = 8",
+                "color = \"#ff0000\"\ncount = 8\nmass = 1.0",
+            )
+            .replace(
+                "color = \"#00ff00\"\ncount = 8",
+                "color = \"#00ff00\"\ncount = 8\nmass = 1.0",
+            )
+            .replace(
+                "color = \"#0000ff\"\ncount = 0",
+                "color = \"#0000ff\"\ncount = 0\nmass = 1.0",
+            );
+        let cfg_a = test_config(&omitted);
+        let cfg_b = test_config(&spelled);
+        let mut a = Sim::new(cfg_a, 4242);
+        let mut b = Sim::new(cfg_b, 4242);
+        for _ in 0..6 {
+            a.tick();
+            b.tick();
+            assert_eq!(
+                snapshot(&a),
+                snapshot(&b),
+                "mass = 1.0 must be bit-identical to omitted mass"
+            );
+        }
     }
 
     // --- spatial hash ------------------------------------------------------
@@ -2304,6 +2444,152 @@ mod tests {
     }
 
     #[test]
+    fn transform_momentum_conserved_with_mass() {
+        // Mechanism 1 with unequal masses: `v_share = P / M_out` (the
+        // reactants' center-of-mass velocity) conserves the **mass-weighted**
+        // momentum exactly, for both fusion and decay. Calling `transform()`
+        // directly (no tick) isolates it from collide.
+        //
+        // Fusion 2->1: two red (m = 2) -> one blue (m = 3).
+        // P = 2·3 + 2·1 = 8, M_out = 3, v_share = 8/3.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 2\nmass = 2.0\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 3.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[0].vx = 3.0;
+        sim.particles[1].x = 12.0;
+        sim.particles[1].y = 10.0;
+        sim.particles[1].vx = 1.0;
+        let p_in = 2.0 * 3.0 + 2.0 * 1.0; // 8
+        sim.transform();
+        assert_eq!(sim.particles.len(), 1);
+        let c = &sim.particles[0];
+        assert_eq!(c.color_index, 1);
+        assert!((c.vx - p_in / 3.0).abs() < 1e-5, "v_share = {}", c.vx);
+        let p_out = 3.0 * c.vx;
+        assert!(
+            (p_out - p_in).abs() < 1e-4,
+            "fusion momentum {p_out} vs {p_in}"
+        );
+
+        // Decay 1->2: one red (m = 3) -> two blue (m = 1 each).
+        // P = 3·4 = 12, M_out = 2, v_share = 6; each product carries m·6 = 6,
+        // total 12 == P.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\nmass = 3.0\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 2 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[0].vx = 4.0;
+        let p_in = 3.0 * 4.0; // 12
+        sim.transform();
+        assert_eq!(sim.particles.len(), 2);
+        assert!(sim.particles.iter().all(|p| p.color_index == 1));
+        assert!(
+            (sim.particles[0].vx - 6.0).abs() < 1e-5,
+            "v_share = {}",
+            sim.particles[0].vx
+        );
+        assert_eq!(sim.particles[0].vx, sim.particles[1].vx);
+        let p_out = 1.0 * sim.particles[0].vx + 1.0 * sim.particles[1].vx;
+        assert!(
+            (p_out - p_in).abs() < 1e-4,
+            "decay momentum {p_out} vs {p_in}"
+        );
+    }
+
+    #[test]
+    fn max_firings_momentum_conserved_with_unequal_masses() {
+        // `max_firings > 1` × unequal masses: each firing conserves momentum
+        // independently (`v_share = P/M_out` per firing, summed in `selected`
+        // order), so the whole multi-firing transform conserves the total
+        // mass-weighted momentum. Three firings of {red×2 (m=2)} →
+        // {blue (m=3) + green (m=4)} consume all six reds; the six products'
+        // total momentum must equal the six reds' total momentum.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 6\nmass = 2.0\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 3.0\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\nmass = 4.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }, { particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 2 }]\nmax_firings = 3\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        for (i, p) in sim.particles.iter_mut().enumerate() {
+            p.x = 10.0 + i as f32 * 2.0;
+            p.y = 10.0;
+            p.vx = 0.5 + i as f32; // distinct velocities
+        }
+        let p_in: f32 = sim
+            .particles
+            .iter()
+            .map(|p| 2.0 * p.vx) // each red m = 2
+            .sum();
+        sim.transform();
+        assert_eq!(sim.particles.len(), 6);
+        assert!(
+            sim.particles.iter().all(|p| p.color_index != 0),
+            "all reds consumed"
+        );
+        assert_eq!(
+            sim.particles.iter().filter(|p| p.color_index == 1).count(),
+            3
+        );
+        assert_eq!(
+            sim.particles.iter().filter(|p| p.color_index == 2).count(),
+            3
+        );
+        let p_out: f32 = sim
+            .particles
+            .iter()
+            .map(|p| {
+                let m = if p.color_index == 1 { 3.0 } else { 4.0 };
+                m * p.vx
+            })
+            .sum();
+        assert!(
+            (p_out - p_in).abs() < 1e-3,
+            "multi-firing momentum {p_out} vs {p_in}"
+        );
+    }
+
+    #[test]
+    fn same_color_products_across_entries_sum_quantity() {
+        // `products = [{A,1},{A,2}]`: the same color appearing in several
+        // entries must count as 3 particles for `M_out` (and for the spawned
+        // count). Red (m=1, v=6) → three blue (m=2): P = 6, M_out = 3·2 = 6,
+        // v_share = 1, and each blue carries m·v_share = 2 — total 6 == P.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 2.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }, { particle = \"#0000ff\", quantity = 2 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.particles[0].vx = 6.0;
+        let p_in = 6.0;
+        sim.transform();
+        assert_eq!(sim.particles.len(), 3);
+        assert!(sim.particles.iter().all(|p| p.color_index == 1));
+        assert!(
+            sim.particles.iter().all(|p| (p.vx - 1.0).abs() < 1e-5),
+            "v_share = P/M_out = 1 for every blue"
+        );
+        let p_out: f32 = sim.particles.iter().map(|p| 2.0 * p.vx).sum();
+        assert!((p_out - p_in).abs() < 1e-4, "momentum {p_out} vs {p_in}");
+    }
+
+    #[test]
     fn transform_recoil_splits_rest_parent() {
         // Mechanism 2: a rest parent decays into two products flying apart
         // along a random unit axis — equal-and-opposite (± release_speed·û),
@@ -2330,6 +2616,42 @@ mod tests {
         let speed_b = (b.vx * b.vx + b.vy * b.vy).sqrt();
         assert!((speed_a - 5.0).abs() < 1e-3, "|v0| = {speed_a}");
         assert!((speed_b - 5.0).abs() < 1e-3, "|v1| = {speed_b}");
+        assert!(sim.rng != before, "the recoil axis is one Rng draw");
+    }
+
+    #[test]
+    fn transform_recoil_impulse_is_mass_weighted() {
+        // Mechanism 2 with unequal product masses: `release_speed` is an
+        // **impulse** `I`, so `Δv_a = +I·û/m_a` and `Δv_b = -I·û/m_b` — the
+        // net momentum change `m_a·Δv_a + m_b·Δv_b = 0` and `|Δv| ∝ 1/m`.
+        // Rest parent (m = 1) decays into blue (m = 2) + green (m = 4):
+        // I = 5 -> |Δv_blue| = 2.5, |Δv_green| = 1.25, momentum 5û + (-5û) = 0.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 2.0\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\nmass = 4.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }, { particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nrelease_speed = 5.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        let before = sim.rng.clone();
+        sim.transform();
+        assert_eq!(sim.particles.len(), 2);
+        let (a, b) = (&sim.particles[0], &sim.particles[1]); // blue (m=2), green (m=4)
+        assert_eq!(a.color_index, 1);
+        assert_eq!(b.color_index, 2);
+        // Momentum: m_a·Δv_a == -m_b·Δv_b (exact: same û, impulses ±5û).
+        let p = 2.0 * a.vx + 4.0 * b.vx;
+        let p_y = 2.0 * a.vy + 4.0 * b.vy;
+        assert!(p.abs() < 1e-4, "net x momentum {p}");
+        assert!(p_y.abs() < 1e-4, "net y momentum {p_y}");
+        // |Δv| ∝ 1/m: 5/2 and 5/4.
+        let speed_a = (a.vx * a.vx + a.vy * a.vy).sqrt();
+        let speed_b = (b.vx * b.vx + b.vy * b.vy).sqrt();
+        assert!((speed_a - 2.5).abs() < 1e-3, "|Δv_blue| = {speed_a}");
+        assert!((speed_b - 1.25).abs() < 1e-3, "|Δv_green| = {speed_b}");
         assert!(sim.rng != before, "the recoil axis is one Rng draw");
     }
 
@@ -2387,6 +2709,44 @@ mod tests {
         assert_eq!(sim.particles[1].vx, -5.0);
         assert_eq!(sim.particles[0].vy, 0.0);
         assert_eq!(sim.particles[1].vy, 0.0);
+        assert!(sim.rng == before, "the blast axis is geometric, not random");
+    }
+
+    #[test]
+    fn transform_blast_impulse_is_mass_weighted() {
+        // Mechanism 3 with unequal masses: the blast is an equal-and-opposite
+        // momentum impulse `Δv_product = -I·û/m_a`, `Δv_neighbor = +I·û/m_j`,
+        // so `m_a·Δv_product == -m_j·Δv_neighbor` (net momentum 0) and the
+        // whole-system momentum is conserved (the neighbor is a pre-existing
+        // particle). Red (m = 1) -> blue product (m = 2), green neighbor
+        // (m = 3) at +4 units: I = 5, û = (1, 0) ->
+        // Δv_blue = -2.5, Δv_green = +5/3. No Rng draw.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 1\nmass = 3.0\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\nmass = 2.0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nrelease_speed = 5.0\nblast_radius = 100.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0; // red, consumed
+        sim.particles[0].y = 10.0;
+        sim.particles[1].x = 14.0; // green neighbor, 4 units right of the centroid
+        sim.particles[1].y = 10.0;
+        let before = sim.rng.clone();
+        sim.transform();
+        // Red consumed; green shifts to index 0 (m = 3); the blue product is
+        // appended at index 1 (m = 2).
+        assert_eq!(sim.particles.len(), 2);
+        let (g, c) = (&sim.particles[0], &sim.particles[1]);
+        assert_eq!(g.color_index, 1);
+        assert_eq!(c.color_index, 2);
+        // Δv_blue = -(5·1)/2 = -2.5, Δv_green = +(5·1)/3 ≈ 1.6667.
+        assert!((c.vx + 2.5).abs() < 1e-5, "product vx = {}", c.vx);
+        assert!((g.vx - 5.0 / 3.0).abs() < 1e-5, "neighbor vx = {}", g.vx);
+        // Mass-weighted momentum ~ 0.
+        let p = 2.0 * c.vx + 3.0 * g.vx;
+        assert!(p.abs() < 1e-4, "net momentum {p}");
         assert!(sim.rng == before, "the blast axis is geometric, not random");
     }
 
@@ -2862,7 +3222,14 @@ mod tests {
         // (id 60, the source) and that particle participates in forces/collide
         // — every trajectory shifted. Sources draw no Rng (velocity comes from
         // the config), so the placement/emission/recoil draw order is
-        // unchanged; golden re-captured from the post-mobile-sources tree.
+        // unchanged; golden re-captured from the post-mobile-sources tree. The
+        // mass feature (plan.md "Mass (weight) + momentum") changes nothing for
+        // this config — every mass is 1.0, so `a = F/1 = F` and `v_share =
+        // P/1 = P/n` exactly — but the **`friction` default flipped to 0.0**
+        // (was 0.5) and this config omits `friction`, so every trajectory
+        // shifted; golden re-captured from the post-mass tree. The change is
+        // friction-default, not mass: a copy of this config with an explicit
+        // `friction = 0.5` line reproduces the previous golden.
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -2874,82 +3241,82 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (10, 0, 2.728935, 61.577995, -0.3286316, -0.14950529),
-            (11, 0, 96.39614, 5.437677, -0.389441, 0.50081885),
-            (12, 0, 31.445396, 36.29179, -0.050337136, 0.100354075),
-            (13, 0, 57.7284, 99.61068, 0.29326016, 0.12129991),
-            (14, 0, 28.794174, 22.71556, 0.0, 0.0),
-            (15, 0, 81.730385, 35.36617, -0.10664247, -0.06682816),
-            (16, 0, 45.813465, 46.857956, 0.0, 0.0),
-            (17, 0, 62.186398, 23.720314, 0.32035625, 0.3457808),
-            (18, 0, 66.50838, 2.7215505, 0.24554954, 0.27492177),
-            (19, 0, 10.708485, 20.836643, -0.4917209, 0.07763928),
-            (20, 0, 93.42984, 26.996405, -0.13249366, -0.10273451),
-            (21, 0, 27.512392, 26.59738, -0.18144196, 0.24009734),
-            (22, 0, 49.640312, 30.855663, 0.3860793, 0.24030383),
-            (23, 0, 21.607336, 22.231985, -0.43916434, 0.017501842),
-            (24, 0, 95.35634, 73.713394, -0.29775357, -0.09996039),
-            (25, 0, 22.20641, 26.652353, -0.43996054, 0.22188261),
-            (26, 0, 75.342354, 66.860725, -0.084283985, -0.1925511),
-            (27, 0, 26.076487, 71.042, -0.31317675, -0.14478768),
-            (28, 0, 8.703849, 89.43516, -0.34125668, -0.213627),
-            (29, 0, 36.191147, 66.88727, 0.2740392, -0.21805695),
-            (30, 1, 66.426056, 30.66008, -0.0663762, 0.17709559),
-            (31, 1, 54.648335, 96.127205, -0.18753277, -0.5539191),
-            (32, 1, 37.343327, 44.336857, -0.08530227, -0.13128844),
-            (33, 1, 81.82148, 39.674202, 0.0, 0.0),
-            (34, 1, 93.486145, 77.40221, -0.57715046, -0.17842689),
-            (35, 1, 12.184751, 73.40459, 0.3662348, -0.56765366),
-            (36, 1, 80.152794, 43.309513, 0.0, 0.0),
-            (37, 1, 49.207203, 10.168835, -0.02103356, 0.49204108),
-            (38, 1, 76.59301, 51.720932, 0.08789134, -0.12957639),
-            (39, 1, 47.207302, 71.15883, 0.061951715, -0.5128672),
-            (40, 1, 52.88111, 15.744123, -0.08721038, 0.3336721),
-            (41, 1, 6.5533953, 43.86229, 0.10055847, 0.047811843),
-            (42, 1, 64.62425, 39.23676, 0.16856721, -0.3889172),
-            (43, 1, 83.55255, 89.22017, -0.28562573, -0.56528723),
-            (44, 1, 63.263607, 79.154976, -0.05044388, -0.28106353),
-            (45, 1, 60.601295, 40.191418, -0.07995296, -0.45851648),
-            (46, 1, 9.72794, 41.31577, 0.2265716, 0.09559612),
-            (47, 1, 92.667885, 38.437172, -0.2920912, 0.007869312),
-            (48, 1, 26.063385, 19.792759, 0.0, 0.0),
-            (49, 1, 97.48592, 54.4641, -0.34415966, -0.24644624),
-            (50, 1, 88.45872, 38.725555, -0.12612228, -0.029637191),
-            (51, 1, 84.67061, 70.38177, -0.31024224, -0.55756783),
-            (52, 1, 83.42647, 65.97838, -0.18767235, -0.5038935),
-            (53, 1, 82.59621, 96.317696, -0.1169297, -0.42644694),
-            (54, 1, 95.456, 50.85628, -0.5262016, -0.26687455),
-            (55, 1, 86.22464, 48.84765, 0.033462554, -0.19079615),
-            (56, 1, 30.50481, 43.62297, 0.07062901, 0.03136504),
-            (57, 1, 72.86552, 16.939219, -0.043487944, 0.49243647),
-            (58, 1, 86.65627, 57.89437, -0.061401717, -0.21007611),
-            (59, 1, 18.980793, 86.34474, 0.74896264, -0.20204961),
-            (60, 0, 71.752335, 49.844692, 0.0, 0.0),
-            (61, 0, 47.44868, 52.296394, 0.04939255, 0.10606718),
-            (62, 1, 66.74706, 7.3653326, -0.2606249, 0.74068314),
-            (63, 0, 49.282272, 47.852085, 0.0, 0.0),
-            (64, 0, 51.32859, 52.56836, 0.0, 0.0),
-            (65, 1, 79.01178, 22.492609, 0.03511686, 0.51811945),
-            (66, 0, 55.905266, 52.123055, 0.07795453, 0.19239925),
-            (67, 1, 66.068985, 17.937496, -0.16572374, 0.561076),
-            (68, 0, 51.014286, 43.422222, 0.0, 0.0),
-            (69, 0, 52.81854, 49.11323, 0.0, 0.0),
-            (70, 1, 36.997673, 51.544407, -0.1540227, 0.01927786),
-            (71, 0, 54.712635, 44.59815, 0.0, 0.0),
-            (72, 1, 82.03834, 3.810079, -0.08911392, 0.9018506),
-            (73, 0, 59.395638, 45.286133, 0.0, 0.0),
-            (74, 0, 56.616848, 48.16334, 0.0, 0.0),
-            (75, 1, 5.640525, 79.36481, -0.10733636, -0.24528253),
-            (76, 0, 59.689896, 49.373306, 0.0, 0.0),
-            (77, 1, 53.69707, 22.261799, -0.0659461, 0.47618735),
-            (78, 0, 62.092407, 52.410973, 0.0, 0.0),
-            (79, 0, 63.153576, 47.227596, 0.0, 0.0),
-            (80, 1, 70.83351, 67.47885, -0.22307082, -0.26708654),
-            (81, 0, 64.005196, 50.44513, 0.0, 0.0),
-            (82, 1, 18.891235, 44.85592, 0.31269336, 0.018561617),
-            (83, 0, 69.09066, 51.85438, 0.0, 0.0),
-            (84, 0, 67.09685, 48.38671, 0.0, 0.0),
-            (85, 1, 12.913718, 60.473232, -0.337708, -0.1463277),
+            (10, 0, 3.2452939, 66.09526, -0.93006873, 4.2187243),
+            (11, 0, 98.66163, 8.533091, 0.74684584, 5.612181),
+            (12, 0, 30.114733, 37.110245, -1.6004442, 1.1908765),
+            (13, 0, 58.631504, 0.62703013, 2.4126086, 2.2069833),
+            (14, 0, 29.071243, 23.052616, 0.0, 0.0),
+            (15, 0, 82.75187, 33.32978, 0.6721402, -2.5934973),
+            (16, 0, 45.569683, 47.482224, 0.0, 0.0),
+            (17, 0, 55.56755, 27.681108, -5.9044104, 5.446274),
+            (18, 0, 66.9461, 3.6701717, 1.3776737, 1.909698),
+            (19, 0, 11.877818, 18.316628, -1.3063662, -2.642689),
+            (20, 0, 87.46181, 22.028965, -6.7909307, -5.726843),
+            (21, 0, 26.821644, 27.380516, -1.8620995, 1.7857158),
+            (22, 0, 51.765503, 30.450613, 3.9525154, 0.19385733),
+            (23, 0, 21.493996, 22.070202, -3.1727693, -0.10979362),
+            (24, 0, 94.33682, 73.22339, -2.5577261, -1.1237739),
+            (25, 0, 19.09192, 26.526821, -5.4999833, 0.9487897),
+            (26, 0, 74.250885, 60.11634, -1.8195324, -8.362827),
+            (27, 0, 24.51668, 69.64357, -3.4201896, -2.3073235),
+            (28, 0, 5.2926135, 91.49987, -5.0951014, 1.1152594),
+            (29, 0, 36.474434, 69.7667, 2.3814318, 2.273381),
+            (30, 1, 63.382595, 32.638897, -3.361595, 2.9727938),
+            (31, 1, 53.807014, 94.9176, -2.2254512, -3.140949),
+            (32, 1, 39.471035, 42.467045, 1.2900616, -3.0509589),
+            (33, 1, 82.02137, 39.32925, -0.053944558, -0.92343056),
+            (34, 1, 92.08812, 77.60829, -4.0599003, -0.359943),
+            (35, 1, 20.380505, 76.535194, 11.836022, 1.375323),
+            (36, 1, 79.90371, 43.001244, -0.40176088, -0.105990425),
+            (37, 1, 44.469173, 5.3574905, -5.8512588, -3.2060328),
+            (38, 1, 77.9739, 46.5116, -0.4778528, -0.10518767),
+            (39, 1, 53.857105, 69.09156, 6.6590123, -4.0906577),
+            (40, 1, 54.053986, 12.955232, 0.31010258, -1.1880372),
+            (41, 1, 7.3684225, 43.720974, 2.7570958, 0.31420788),
+            (42, 1, 64.96846, 39.2301, 1.3968072, -1.0066892),
+            (43, 1, 81.54881, 88.99649, -3.695111, -2.336688),
+            (44, 1, 61.003445, 82.76897, -3.2935834, 3.1888304),
+            (45, 1, 60.469864, 39.96124, 0.11516744, -2.0079923),
+            (46, 1, 11.409911, 41.945, 4.489663, 0.49951363),
+            (47, 1, 92.56356, 40.95584, -1.7025473, 2.452612),
+            (48, 1, 26.370272, 20.102234, 0.0, 0.0),
+            (49, 1, 96.43929, 54.280636, -2.970059, -1.8224462),
+            (50, 1, 86.58227, 44.008152, -2.413486, 5.6998196),
+            (51, 1, 82.58678, 73.47619, -3.9402428, 1.4201846),
+            (52, 1, 81.5323, 66.20006, -3.0323193, -2.2582946),
+            (53, 1, 86.6155, 92.68902, 3.7414775, -5.415213),
+            (54, 1, 94.21013, 50.03608, -4.1722717, -2.644871),
+            (55, 1, 84.540504, 49.02149, -2.3597004, -0.63785976),
+            (56, 1, 26.099499, 46.860943, -4.5958943, 3.5963318),
+            (57, 1, 77.857925, 13.716755, 4.6095657, -0.8430707),
+            (58, 1, 84.77967, 58.081223, -2.8457348, -0.7561974),
+            (59, 1, 18.654371, 88.58737, 2.7623808, 1.5559944),
+            (60, 0, 59.118587, 58.068077, 0.0, 0.0),
+            (61, 0, 45.953968, 54.25215, 0.0, 0.0),
+            (62, 1, 66.14554, 8.289881, -2.1484025, 4.2257147),
+            (63, 0, 48.93489, 43.967854, 0.0, 0.0),
+            (64, 0, 49.174637, 51.966232, 0.0, 0.0),
+            (65, 1, 78.23007, 23.693676, -1.4813297, 3.9426908),
+            (66, 0, 58.13809, 51.147686, 0.0, 0.0),
+            (67, 1, 66.34917, 19.110712, -0.580179, 3.303115),
+            (68, 0, 57.796623, 42.93468, 0.0, 0.0),
+            (69, 0, 54.999763, 48.13427, 0.0, 0.0),
+            (70, 1, 35.352688, 49.89481, -2.7156355, -1.8121248),
+            (71, 0, 49.588425, 47.914104, 0.0, 0.0),
+            (72, 1, 81.39011, 7.9543834, -0.9180248, 7.4856358),
+            (73, 0, 57.888466, 46.933624, 0.0, 0.0),
+            (74, 0, 53.465298, 44.332138, 1.1189718, -1.2258807),
+            (75, 1, 99.57581, 80.42355, -7.4470563, 0.10447122),
+            (76, 0, 51.779583, 50.587086, 0.0, 0.0),
+            (77, 1, 55.482025, 22.573845, 1.9070255, 1.9472358),
+            (78, 0, 49.37122, 57.297295, 0.0, 0.0),
+            (79, 0, 52.26498, 54.535748, 0.0, 0.0),
+            (80, 1, 73.162735, 69.89136, 1.9138391, 1.924861),
+            (81, 0, 53.87468, 52.303265, 0.0, 0.0),
+            (82, 1, 18.071354, 43.895046, -0.73642224, -0.8942401),
+            (83, 0, 58.15617, 56.63107, 0.0, 0.0),
+            (84, 0, 55.52163, 53.62122, 0.0, 0.0),
+            (85, 1, 12.172332, 58.309338, -1.9476122, -2.7928057),
         ];
         assert_eq!(snapshot(&sim), expected);
     }
@@ -3328,6 +3695,7 @@ mod tests {
                 crate::config::Color::parse("#00ff00").unwrap(),
             ],
             initial_counts: vec![30, 30],
+            masses: vec![1.0, 1.0],
             sources: vec![],
             attraction: vec![vec![0.0, 0.7], vec![0.7, 0.0]],
             transformations: vec![],

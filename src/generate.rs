@@ -10,6 +10,10 @@
 //! - **G2 — extinction:** every color (including sources) can be removed by
 //!   some chain of transformations ending in a death rule (empty `products`).
 //!   (No color piles up forever with no way out.)
+//! - **G3 — mass-decreasing chemistry:** every rule with products consumes
+//!   more mass than it produces (`Σ input mass > Σ output mass`); `friction`
+//!   is always `0.0`. Mass is "burned" into speed while momentum stays
+//!   conserved — the plan.md "Mass (weight) + momentum" chemistry.
 //!
 //! The construction is a minimal "backbone" chain that forces both properties,
 //! plus free-form random extras on top — G1/G2 are monotone under adding
@@ -25,6 +29,13 @@
 //! catalyst — `{n_i, s_0} -> {n_{i+1}}` — which preserves G1/G2 exactly (the
 //! catalyst is always derivable and every color is an ingredient of a rule
 //! whose products are extinguishable).
+//!
+//! **Canonical entry form:** the emitted text never repeats a color across a
+//! rule's ingredient/product entries — same-color entries are merged into one
+//! entry with the summed quantity (`{s_0, s_0}` renders as a single
+//! `quantity = 2` ingredient, not two `quantity = 1` entries). The greedy
+//! matcher treats both forms identically, so this is purely a text-shape
+//! guarantee.
 //!
 //! The generator's PRNG shapes only the config *text* — it is **not** part of
 //! the simulation determinism tuple. A generated config is as deterministic to
@@ -82,10 +93,11 @@ impl std::error::Error for GenerateError {}
 
 /// Generate a complete, valid config TOML string (plan.md §3.8).
 ///
-/// The returned text round-trips through [`Config::from_toml`], and both
-/// fixpoint guarantees ([`all_reachable`] / [`all_extinguishable`]) are
-/// re-checked before the text is returned — an internal failure surfaces as
-/// [`GenerateError::Internal`] instead of a broken file.
+/// The returned text round-trips through [`Config::from_toml`], and all three
+/// guarantees ([`all_reachable`] / [`all_extinguishable`] /
+/// [`all_mass_decreasing`]) are re-checked before the text is returned — an
+/// internal failure surfaces as [`GenerateError::Internal`] instead of a
+/// broken file.
 pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
     if opts.colors < 2 {
         return Err(GenerateError::InvalidInput(format!(
@@ -118,8 +130,9 @@ pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
     })?;
 
     // Self-verify: parse back through the real config pipeline, then re-run
-    // the two fixpoint guarantees. A failure here is a generator bug — refuse
-    // to return the text rather than let a broken config be written.
+    // the three guarantees (G1/G2 fixpoints + G3 mass-decreasing). A failure
+    // here is a generator bug — refuse to return the text rather than let a
+    // broken config be written.
     let cfg = Config::from_toml(&text).map_err(|e| {
         GenerateError::Internal(format!("generated config failed to parse/validate: {e}"))
     })?;
@@ -138,6 +151,11 @@ pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
             "generated config contains a single-particle transformation (a rule must consume >= 2 particles)".to_string(),
         ));
     }
+    if !all_mass_decreasing(&cfg) {
+        return Err(GenerateError::Internal(
+            "generated config contains a rule whose products are not mass-decreasing (Σ input mass must be > Σ output mass)".to_string(),
+        ));
+    }
     Ok(text)
 }
 
@@ -151,6 +169,31 @@ pub(crate) fn no_single_particle_rules(cfg: &Config) -> bool {
         let ing_total: u32 = t.ingredients.iter().map(|i| i.quantity).sum();
         let prod_total: u32 = t.products.iter().map(|p| p.quantity).sum();
         (2..=5).contains(&ing_total) && (prod_total == 0 || (1..=10).contains(&prod_total))
+    })
+}
+
+/// G3 (plan.md §3.4): every rule with **non-empty** products is
+/// **mass-decreasing** — `Σ ingredient mass·quantity > Σ product mass·quantity`.
+/// Death rules (empty products) are exempt: they consume mass into nothing,
+/// the intended sink. The sums run in `f64` so sub-ulp f32 rounding of the
+/// totals can never flake the guarantee: masses are small (`0.25..~8`) and
+/// quantities `1..=10`, so every term and sum here is exact in f64.
+pub(crate) fn all_mass_decreasing(cfg: &Config) -> bool {
+    cfg.transformations.iter().all(|t| {
+        if t.products.is_empty() {
+            return true; // death: nothing is produced
+        }
+        let m_in: f64 = t
+            .ingredients
+            .iter()
+            .map(|i| cfg.masses[i.color_index] as f64 * i.quantity as f64)
+            .sum();
+        let m_out: f64 = t
+            .products
+            .iter()
+            .map(|p| cfg.masses[p.color_index] as f64 * p.quantity as f64)
+            .sum();
+        m_in > m_out
     })
 }
 
@@ -222,8 +265,9 @@ pub(crate) fn all_extinguishable(cfg: &Config) -> bool {
 /// generated config for a given seed. The order is:
 ///
 /// world/physics (§3.7) → distinct colors (§3.2) → source shuffle (§3.3) →
-/// per-color counts → source positions/rates → backbone rules (§3.4) →
-/// extra rules (§3.5) → attraction pairs (§3.6).
+/// per-color masses (§3.2, mass feature) → per-color counts → source
+/// positions/rates → backbone rules (§3.4) → extra rules (§3.5) → attraction
+/// pairs (§3.6).
 fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
     // §3.7 world / physics parameters.
     let x_size = rng.random_range(512..=2048u64);
@@ -234,7 +278,11 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
     // Strictly > min_radius (validation requires it; the tent needs a peak).
     let max_radius = min_radius + rng.random_range(20.0..=80.0);
     let repel = rng.random_range(0.5..=1.5);
-    let friction = rng.random_range(0.0..=0.5);
+    // Friction is always 0.0: it is the entropy sink that dissipates momentum,
+    // so a momentum-conserving chemistry turns it off (plan.md §3.1). This
+    // removed one Rng draw — generated configs for a given seed changed once,
+    // an accepted consequence of the feature.
+    let friction = 0.0;
     let initial_speed = rng.random_range(0.0..=15.0);
     let force_scale = rng.random_range(0.5..=2.0);
 
@@ -257,11 +305,50 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
     let nonsources: Vec<usize> = order[opts.sources..].to_vec();
     let m = nonsources.len();
 
+    // §3.2 masses — assigned **after** the shuffle so the source/nonsource
+    // split is known (plan.md §3.2). The construction makes every backbone
+    // rule mass-decreasing by design:
+    //
+    //   src_mass = U[2, 4];  every source gets it.
+    //   m(n_0)    = U[MASS_MIN, 2·src_mass)   (open range: strictly < 2·src_mass)
+    //   m(n_{i+1}) = max(MASS_MIN, m(n_i) · U[0.6, 0.95])   (non-increasing)
+    //
+    // Backbone rules are all 2→1 with the root source as catalyst:
+    //   {s_0, s_0} -> {n_0}      needs 2·src_mass > m(n_0)     ✓ (open range)
+    //   {n_i, s_0} -> {n_{i+1}}  needs m(n_i) + src_mass > m(n_{i+1}) ✓
+    //                              (m(n_i) >= m(n_{i+1}) and src_mass >= 2 > 0;
+    //                               x+x == 2x and m <= 8, so no rounding-to-self)
+    //   {s_j, s_0} -> {n_0}      needs 2·src_mass > m(n_0)     ✓ (same as root)
+    //   death rules               (no products -> N/A)
+    //
+    // The `MASS_MIN = 0.25` floor keeps masses positive and away from
+    // subnormals on long chains while preserving non-increasing. In the m == 0
+    // edge case (all colors are sources) there is no chain — only death rules
+    // — so every color just gets `src_mass`.
+    const MASS_MIN: f32 = 0.25;
+    let src_mass = rng.random_range(2.0..=4.0);
+    let mut masses: Vec<f32> = vec![0.0; opts.colors];
+    for &si in &sources {
+        masses[si] = src_mass;
+    }
+    if m > 0 {
+        masses[nonsources[0]] = rng.random_range(MASS_MIN..2.0 * src_mass);
+        for i in 1..m {
+            masses[nonsources[i]] =
+                (masses[nonsources[i - 1]] * rng.random_range(0.6..=0.95)).max(MASS_MIN);
+        }
+    }
+    // Mass lookup by color for the extra-rule G3 check below.
+    let mass_of: std::collections::HashMap<Color, f32> =
+        colors.iter().copied().zip(masses.iter().copied()).collect();
+
     let particles: Vec<RawParticle> = colors
         .iter()
-        .map(|&c| RawParticle {
+        .zip(masses.iter())
+        .map(|(&c, &mass)| RawParticle {
             color: c,
             count: rng.random_range(300..=3000u32),
+            mass,
         })
         .collect();
 
@@ -296,8 +383,9 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
     // extinguishable via the death rule, and by backward induction every `n_i`
     // (`{n_i, s_0} -> {n_{i+1}}`) and every source (`{s_j, s_0} -> {n_0}`)
     // is extinguishable. Same-color ingredients (e.g. `{s_0, s_0}`) are two
-    // particles of one color, which the greedy matcher treats exactly like a
-    // quantity-2 entry.
+    // particles of one color; the canonical-form pass at the end of `build_raw`
+    // renders them as a single `quantity = 2` entry (the greedy matcher treats
+    // both forms identically).
     let mut rules: Vec<RawTransformation> = Vec::new();
     if m == 0 {
         // Every color is a source; reachability is trivially true. One death
@@ -332,7 +420,13 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
     // add production/death paths). Every rule consumes 2..=5 ingredient
     // particles (smaller more probable) and produces 1..=10 product particles
     // (smaller more probable); death rules (probability ~1/4) have empty
-    // products.
+    // products. Extras are then forced to obey G3 — every rule with products
+    // must be **mass-decreasing** (Σ input mass > Σ output mass): products are
+    // drawn and rejected unless they satisfy G3, retrying a bounded number of
+    // times; if no draw qualifies, the rule falls back to death (always legal,
+    // and G1/G2 are untouched because extras are monotone additions — a death
+    // extra only adds extinction paths). The retry draws are PRNG-driven and
+    // deterministic (plan.md §3.3).
     for _ in 0..opts.extra {
         let ingredients: Vec<RawIngredient> = split_particles(rng, opts.colors, 2, 5)
             .into_iter()
@@ -341,16 +435,22 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
                 quantity,
             })
             .collect();
+        // G3 mass check in **f64** — exactly the same sums `all_mass_decreasing`
+        // uses in `generate()`'s self-check, so a draw that passes here can
+        // never fail verification (f32 sums could round `m_out < m_in` when the
+        // exact values are equal — a mass-identical rule — and then the f64
+        // self-check would reject the whole config as `GenerateError::Internal`
+        // for a legal seed; see the "Mass (weight) + momentum" review). Masses
+        // are f32 (exact in f64) and quantities `1..=10`, so every sum is
+        // exact in f64.
+        let m_in: f64 = ingredients
+            .iter()
+            .map(|ing| mass_of[&ing.particle] as f64 * ing.quantity as f64)
+            .sum();
         let products: Vec<RawIngredient> = if rng.random_bool(0.25) {
             vec![] // death
         } else {
-            split_particles(rng, opts.colors, 1, 10)
-                .into_iter()
-                .map(|(i, quantity)| RawIngredient {
-                    particle: colors[i],
-                    quantity,
-                })
-                .collect()
+            draw_mass_decreasing_products(rng, opts.colors, &colors, &mass_of, m_in)
         };
         // Energy flavor follows the actual spawned count: 1 product -> blast
         // (release_speed + blast_radius), >= 2 -> recoil (release_speed only).
@@ -400,6 +500,22 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
         }
     }
 
+    // Canonical entry form: no rule repeats a color across its ingredient or
+    // product entries — same-color entries are merged into a single entry with
+    // the summed quantity (`{s_0, s_0}` renders as one `quantity = 2`
+    // ingredient, never two `quantity = 1` entries of the same color). The
+    // greedy matcher treats both forms identically, and this pass draws **no
+    // RNG**, so the deterministic draw order — and every config for a given
+    // seed — is otherwise unchanged.
+    let rules: Vec<RawTransformation> = rules
+        .into_iter()
+        .map(|mut rule| {
+            rule.ingredients = merge_same_color(&rule.ingredients);
+            rule.products = merge_same_color(&rule.products);
+            rule
+        })
+        .collect();
+
     RawConfig {
         x_size: Some(x_size),
         y_size: Some(y_size),
@@ -422,7 +538,9 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
 /// A backbone rule `{a x1 + b x1} -> {to x1}`: two ingredient particles (the
 /// root source is the usual catalyst), one product, random `max_firings`,
 /// optionally with a blast (single-product rules can blast; recoil needs >= 2
-/// products, so it is left to the extras).
+/// products, so it is left to the extras). When `a == b` (the root rule
+/// `{s_0, s_0}`), the canonical-form pass merges the two entries into one
+/// `quantity = 2` entry in the emitted text.
 fn backbone_rule2(
     a: usize,
     b: usize,
@@ -481,6 +599,27 @@ fn catalyst_death(
     }
 }
 
+/// Merge same-color entries of an ingredient/product list into one entry with
+/// the summed quantity, preserving first-occurrence order. The canonical-form
+/// pass in [`build_raw`] runs this over every rule so the emitted text never
+/// repeats a color across entries — `{a, a}` renders as a single
+/// `quantity = 2` entry, which the greedy matcher treats exactly like two
+/// `quantity = 1` entries. Pure text normalization: draws **no RNG**, so the
+/// generator's deterministic draw order is untouched.
+fn merge_same_color(entries: &[RawIngredient]) -> Vec<RawIngredient> {
+    let mut merged: Vec<RawIngredient> = Vec::with_capacity(entries.len());
+    for e in entries {
+        match merged.iter_mut().find(|m| m.particle == e.particle) {
+            Some(m) => m.quantity += e.quantity,
+            None => merged.push(RawIngredient {
+                particle: e.particle,
+                quantity: e.quantity,
+            }),
+        }
+    }
+    merged
+}
+
 /// Pick a value in `min..=max` with **linearly decaying weight** — smaller
 /// values are more probable: `weight(v) = max - v + 1` (e.g. for 2..=5 the
 /// odds are 4:3:2:1).
@@ -502,9 +641,9 @@ fn pick_small(rng: &mut ChaCha8Rng, min: usize, max: usize) -> usize {
 /// probable) into a random number of distinct-color entries, each with
 /// quantity `>= 1` (the number of entries is also skewed small, capped by the
 /// total and the palette size). Returns `(color_index, quantity)` pairs whose
-/// quantities sum to the total. Same-color duplication is *not* merged: two
-/// entries of one color read as "two particles of the same color", which the
-/// greedy matcher treats exactly like a quantity-2 entry.
+/// quantities sum to the total. The picked indices are **distinct**, so the
+/// pairs never repeat a color; the canonical-form pass in `build_raw` merges
+/// same-color entries from any other source before serialization.
 fn split_particles(
     rng: &mut ChaCha8Rng,
     n_colors: usize,
@@ -520,6 +659,48 @@ fn split_particles(
         extra -= 1;
     }
     pick_k(rng, n_colors, k).into_iter().zip(parts).collect()
+}
+
+/// How many product draws an extra rule attempts before falling back to death
+/// (plan.md §3.3).
+const MAX_MASS_ATTEMPTS: usize = 5;
+
+/// Draw `1..=10` product particles (smaller more probable, via
+/// [`split_particles`]) whose **total mass is strictly below `m_in`** (G3,
+/// plan.md §3.3), retrying up to [`MAX_MASS_ATTEMPTS`] times. If no draw
+/// qualifies, fall back to `vec![]` — a death rule (always legal: G1/G2 are
+/// monotone under extra death rules and `no_single_particle_rules` still holds
+/// because the ingredients were already drawn as 2..=5). The retries are
+/// PRNG-driven, so the result is deterministic for a given seed.
+///
+/// Both sums run in **f64** (masses are f32 → exact in f64, quantities
+/// `1..=10`), matching [`all_mass_decreasing`] exactly — acceptance here and
+/// verification in `generate()` can never disagree, so a legal seed can never
+/// hard-fail the self-check (see the "Mass (weight) + momentum" review).
+fn draw_mass_decreasing_products(
+    rng: &mut ChaCha8Rng,
+    n_colors: usize,
+    colors: &[Color],
+    mass_of: &std::collections::HashMap<Color, f32>,
+    m_in: f64,
+) -> Vec<RawIngredient> {
+    for _ in 0..MAX_MASS_ATTEMPTS {
+        let products: Vec<RawIngredient> = split_particles(rng, n_colors, 1, 10)
+            .into_iter()
+            .map(|(i, quantity)| RawIngredient {
+                particle: colors[i],
+                quantity,
+            })
+            .collect();
+        let m_out: f64 = products
+            .iter()
+            .map(|p| mass_of[&p.particle] as f64 * p.quantity as f64)
+            .sum();
+        if m_out < m_in {
+            return products;
+        }
+    }
+    vec![]
 }
 
 /// With probability ~0.3, give a single-product rule a blast:
@@ -617,9 +798,18 @@ mod tests {
         );
         // Each death rule consumes two particles: the source itself plus the
         // root source as the catalyst (no single-particle transformations).
+        // Same-color entries are merged, so the root's own death rule
+        // `{s_0, s_0} -> ∅` is a single quantity-2 entry; every rule's
+        // ingredient entries must be distinct colors summing to 2.
         let root = cfg.sources[0].color_index;
         for t in &cfg.transformations {
-            assert_eq!(t.ingredients.len(), 2, "two ingredients per death rule");
+            let mut seen: HashSet<usize> = HashSet::new();
+            for ing in &t.ingredients {
+                assert!(
+                    seen.insert(ing.color_index),
+                    "ingredient colors must be distinct (same-color entries merged)"
+                );
+            }
             assert_eq!(
                 t.ingredients.iter().map(|i| i.quantity).sum::<u32>(),
                 2,
@@ -644,10 +834,13 @@ mod tests {
         assert_eq!(cfg.sources.len(), 1);
         assert_eq!(cfg.transformations.len(), 2);
         let src_color = cfg.sources[0].color_index;
-        // {s_0, s_0} -> {n_0}: two particles of the same color.
+        // {s_0, s_0} -> {n_0}: two particles of the same color, merged into a
+        // single quantity-2 ingredient entry (the emitted text never repeats a
+        // color across a rule's entries).
         let first = &cfg.transformations[0];
-        assert_eq!(first.ingredients.len(), 2);
-        assert!(first.ingredients.iter().all(|i| i.color_index == src_color));
+        assert_eq!(first.ingredients.len(), 1);
+        assert_eq!(first.ingredients[0].color_index, src_color);
+        assert_eq!(first.ingredients[0].quantity, 2);
         assert_eq!(first.products.len(), 1);
         // {n_0, s_0} -> ∅: the death terminal.
         let death = &cfg.transformations[1];
@@ -670,6 +863,39 @@ mod tests {
                         no_single_particle_rules(&cfg),
                         "single-particle rule found: N={colors} S={sources} seed={seed}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_rule_repeats_a_color_across_entries() {
+        // Canonical entry form: same-color ingredient/product entries are
+        // merged into one entry with the summed quantity, so the emitted text
+        // never repeats a color within a rule — e.g. the backbone root rule
+        // `{s_0, s_0} -> {n_0}` renders as a single `quantity = 2` ingredient,
+        // not two `quantity = 1` entries of the same color. The greedy
+        // matcher treats both forms identically; this pins the text shape.
+        for colors in 2..=10usize {
+            for sources in 1..=colors {
+                for seed in [1u64, 7, 42] {
+                    let cfg = Config::from_toml(&generate_ok(colors, sources, 6, seed)).unwrap();
+                    for (ri, t) in cfg.transformations.iter().enumerate() {
+                        let mut seen_ing: HashSet<usize> = HashSet::new();
+                        for ing in &t.ingredients {
+                            assert!(
+                                seen_ing.insert(ing.color_index),
+                                "repeated ingredient color in rule {ri}: N={colors} S={sources} seed={seed}"
+                            );
+                        }
+                        let mut seen_prod: HashSet<usize> = HashSet::new();
+                        for prod in &t.products {
+                            assert!(
+                                seen_prod.insert(prod.color_index),
+                                "repeated product color in rule {ri}: N={colors} S={sources} seed={seed}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -718,6 +944,167 @@ mod tests {
             prod_totals.keys().all(|&k| k == 0 || (1..=10).contains(&k)),
             "product totals out of 0..=10: {prod_totals:?}"
         );
+    }
+
+    #[test]
+    fn all_generated_rules_are_mass_decreasing() {
+        // G3 (plan.md §3.4): every rule with non-empty products consumes more
+        // mass than it produces — across the (N, S) grid and several seeds.
+        // `generate` itself self-checks this, so a violation would already be
+        // an Internal error; this pins it directly on the resolved configs.
+        // (Note: acceptance inside `build_raw` and this check both run in f64,
+        // so a config `generate` returns can never fail here.)
+        for colors in 2..=10usize {
+            for sources in 1..=colors {
+                for seed in [1u64, 7, 42] {
+                    let cfg = Config::from_toml(&generate_ok(colors, sources, 6, seed)).unwrap();
+                    assert!(
+                        all_mass_decreasing(&cfg),
+                        "mass-increasing rule: N={colors} S={sources} seed={seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mass_decreasing_acceptance_matches_self_check() {
+        // Regression for the f32/f64 acceptance mismatch: these exact legal
+        // invocations used to hard-fail `generate` with
+        // `GenerateError::Internal` ("products are not mass-decreasing") because
+        // the extra-rule acceptance summed masses in f32 (rounding `m_out <
+        // m_in` for a mass-identical rule) while the f64 self-check correctly
+        // saw `m_out == m_in`. With both sides in f64, every one must succeed
+        // and the returned config must pass `all_mass_decreasing`.
+        let cases: [(usize, usize, usize, u64); 6] = [
+            (4, 1, 15, 206),
+            (3, 1, 20, 32),
+            (2, 2, 2, 417),
+            (4, 2, 15, 232),
+            (5, 3, 10, 173),
+            (6, 3, 20, 450),
+        ];
+        for (colors, sources, extra, seed) in cases {
+            let text = generate(&GenOptions {
+                colors,
+                sources,
+                extra,
+                seed: Some(seed),
+            })
+            .unwrap_or_else(|e| panic!("N={colors} S={sources} K={extra} seed={seed}: {e}"));
+            let cfg = Config::from_toml(&text).expect("generated config must parse");
+            assert!(
+                all_mass_decreasing(&cfg),
+                "N={colors} S={sources} K={extra} seed={seed}: G3 violated"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_friction_is_always_zero() {
+        // Friction is the entropy sink that dissipates momentum; a
+        // momentum-conserving chemistry always turns it off (plan.md §3.1).
+        for seed in 0..20u64 {
+            let cfg = Config::from_toml(&generate_ok(7, 2, 6, seed)).unwrap();
+            assert_eq!(cfg.friction, 0.0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn backbone_masses_satisfy_the_chain() {
+        // plan.md §3.2: sources share one mass; the non-source chain is
+        // non-increasing with `m(n_0) < 2·src_mass`. N=4, S=1, extra=0 gives
+        // exactly the backbone: {s0,s0}->{n0}, {n0,s0}->{n1}, {n1,s0}->{n2},
+        // {n2,s0}->∅ (walked via the rules' products).
+        let cfg = Config::from_toml(&generate_ok(4, 1, 0, 9)).unwrap();
+        assert_eq!(cfg.transformations.len(), 4); // 3 chain + 1 death
+        let root = cfg.sources[0].color_index;
+        let src_mass = cfg.masses[root];
+        assert!((2.0..=4.0).contains(&src_mass), "src_mass = {src_mass}");
+        for s in &cfg.sources {
+            assert_eq!(
+                cfg.masses[s.color_index], src_mass,
+                "all sources share one mass"
+            );
+        }
+        // Walk the chain from the rules: rule i's single product is n_i.
+        let n: Vec<usize> = cfg.transformations[..3]
+            .iter()
+            .map(|t| t.products[0].color_index)
+            .collect();
+        assert!(cfg.masses[n[0]] < 2.0 * src_mass, "m(n_0) < 2·src_mass");
+        for w in n.windows(2) {
+            assert!(
+                cfg.masses[w[1]] <= cfg.masses[w[0]],
+                "chain must be non-increasing: {} -> {}",
+                cfg.masses[w[0]],
+                cfg.masses[w[1]]
+            );
+        }
+        // The terminal death rule consumes the last chain color + the root.
+        let death = &cfg.transformations[3];
+        assert!(death.products.is_empty());
+        assert!(death.ingredients.iter().any(|i| i.color_index == n[2]));
+        assert!(death.ingredients.iter().any(|i| i.color_index == root));
+    }
+
+    #[test]
+    fn extras_fall_back_to_death_when_mass_would_grow() {
+        // G3 retry+fallback (plan.md §3.3) pinned at the helper level, plus a
+        // structural check over generated configs:
+        //
+        // 1. m_in below every possible single-particle mass -> no draw can
+        //    qualify -> all MAX_MASS_ATTEMPTS retries exhaust and the rule
+        //    falls back to death (empty products) on every seed.
+        // 2. m_in above every possible total (10 particles of the heaviest
+        //    color) -> every draw qualifies -> non-empty products on every seed.
+        // 3. Across many generated configs, no rule with products violates
+        //    G3 (Σ in > Σ out) — the fallback guarantees the property even
+        //    when a drawn products set would grow mass.
+        let colors: Vec<Color> = vec![
+            Color::parse("#ff0000").unwrap(),
+            Color::parse("#00ff00").unwrap(),
+        ];
+        let mut mass_of: std::collections::HashMap<Color, f32> = std::collections::HashMap::new();
+        mass_of.insert(colors[0], 4.0);
+        mass_of.insert(colors[1], 0.25);
+
+        // m_in = 0.1: even one light (0.25) particle exceeds it -> always death.
+        for seed in 0..20u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for _ in 0..10 {
+                let products = draw_mass_decreasing_products(&mut rng, 2, &colors, &mass_of, 0.1);
+                assert!(
+                    products.is_empty(),
+                    "seed {seed}: a draw must not qualify below the mass floor"
+                );
+            }
+        }
+        // m_in = 100.0: max product mass 10·4 = 40 < 100 -> always products.
+        for seed in 0..20u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for _ in 0..10 {
+                let products = draw_mass_decreasing_products(&mut rng, 2, &colors, &mass_of, 100.0);
+                assert!(
+                    !products.is_empty(),
+                    "seed {seed}: every draw must qualify with a huge m_in"
+                );
+                let m_out: f64 = products
+                    .iter()
+                    .map(|p| mass_of[&p.particle] as f64 * p.quantity as f64)
+                    .sum();
+                assert!(m_out < 100.0);
+            }
+        }
+
+        // Structural: generated extras never violate G3 across many seeds.
+        for seed in 0..30u64 {
+            let cfg = Config::from_toml(&generate_ok(7, 2, 10, seed)).unwrap();
+            assert!(
+                all_mass_decreasing(&cfg),
+                "seed {seed}: a products rule is not mass-decreasing"
+            );
+        }
     }
 
     #[test]

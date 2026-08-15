@@ -87,7 +87,7 @@ TOML scoping would otherwise attach them to that table.
 | `min_radius` | float | `20.0` | Rest distance / repulsion boundary (see below). |
 | `max_radius` | float | `80.0` | Max reach of the force (see below). Must be `> min_radius`. |
 | `repel` | float | `1.0` | Universal short-range repulsion strength. |
-| `friction` | float | `0.5` | Per-tick velocity damping, `v *= 1 - friction` (`0..=1`). |
+| `friction` | float | `0.0` | Per-tick velocity damping, `v *= 1 - friction` (`0..=1`). Defaults to `0` — friction is the entropy sink that dissipates momentum, so a momentum-conserving sim turns it off; set it explicitly for damping. |
 | `initial_speed` | float | `10.0` | Max random speed for initially-placed and source-emitted particles (random direction + magnitude in `[0, initial_speed]`). `0` starts everything at rest. |
 | `force_scale` | float | `1.0` | Global multiplier on all forces (including the repulsion). |
 | `workers` | int | `8` | Thread chunks for the force step and collision detection (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
@@ -98,6 +98,10 @@ TOML scoping would otherwise attach them to that table.
 |---|---|---|---|
 | `color` | string | *(required)* | Hex `#rrggbb` (case-insensitive), must be unique. |
 | `count` | int | `0` | How many of this color are placed at random at the start. |
+| `mass` | float | `1.0` | Per-color mass (`> 0`). Heavier particles are pushed less (`a = F/m`), and transformations conserve the **mass-weighted** momentum (`p = m·v`). With the default `1.0`, mass is a no-op (bit-identical to the pre-mass behavior). |
+
+Mass is **per color, not per particle**: particles of a color are identical, and the
+recording format stores only `color_index`/`x`/`y`, so mass needs no recording change.
 
 ### `[[sources]]` — emitters
 
@@ -134,8 +138,9 @@ the resolved config, keeping the cross-machine determinism guarantee intact.
   the attraction rule — that universal short-range repulsion is what gives particles a
   stable rest distance instead of collapsing into a pile.
 - **`friction` damps velocity every tick** (`v *= 1 − friction`), so structures form and
-  persist instead of staying a boiling gas. Set `0` for a conservative, energy-conserving
-  system.
+  persist instead of staying a boiling gas. It is the entropy sink that dissipates
+  momentum, so it **defaults to `0`** (a conservative, momentum-conserving system) and the
+  generator always emits `0`; set it explicitly for a calmer, more "solid" world.
 - **`initial_speed` warms the start up**: every placed particle (and every particle a
   `[[sources]]` emitter spawns) gets a random velocity — a random direction with a
   magnitude in `[0, initial_speed]` — instead of starting from rest. Set `0` for the
@@ -147,7 +152,7 @@ the resolved config, keeping the cross-machine determinism guarantee intact.
 |---|---|---|---|
 | `ingredients` | array | *(required)* | The particles to consume (non-empty). |
 | `products` | array | *(required)* | The particles produced; may be **empty** for a "death" rule (see below). |
-| `release_speed` | float | `0.0` | Energy released per firing: recoil for multi-product rules, blast for 1-product rules (below). |
+| `release_speed` | float | `0.0` | Energy released per firing as an **impulse** `I` (momentum, not speed): recoil for multi-product rules, blast for 1-product rules (below). With mass 1 it equals the old velocity kick. |
 | `blast_radius` | float | `0.0` | Blast reach for 1-product rules; ignored for multi-product rules. |
 | `radius` | float | `min_radius` | Reaction distance: ingredients must each be within this of each other to react. |
 | `max_firings` | int | `1` | Max times the rule fires per tick (see below). |
@@ -159,17 +164,30 @@ distance), so adjacent particles in a life-like cluster react by default — it 
 hard-core collision distance (`2 × particle_radius`), which the universal repulsion keeps
 particles far above.
 
-Reactions are **momentum-conserving**: the products inherit the consumed particles' total
-momentum split evenly (`v_share = P / n_products`), so a fusion carries its reactants'
-momentum and a decay splits it. With `release_speed > 0` they also release energy:
+Reactions are **momentum-conserving**: momentum is `p = m·v` (per-color `mass`, default 1),
+and the products spawn with `v_share = P / M_out` — the consumed particles' total
+mass-weighted momentum `P` (summed in ingredient order) divided by the products' total mass
+`M_out` — i.e. the reactants' center-of-mass velocity. Total output momentum
+`= v_share · M_out = P` mathematically for every firing (in f32, to within
+rounding of the per-product `m_j · v_share` terms; exact when every mass is 1), so a fusion
+carries its reactants'
+momentum and a decay splits it (by mass when the products have different masses). The one
+exception is a **death** rule, which discards the consumed momentum (see below). With
+`release_speed > 0` the rule also releases energy as an **impulse** `I` — equal-and-opposite
+momentum kicks (`Δv = ±I·û/m`, so `Σ m·Δv = 0`; with all masses 1 this is exactly the old
+velocity kick):
 
 - **Multi-product rules** (`n_products ≥ 2`) — the first two products fly apart back-to-back
-  along a random axis at `± release_speed`: a decay that literally turns mass into movement.
+  along a random axis with impulses `± I·û / m`: a decay that literally turns mass into
+  movement (heavier products are pushed less).
 - **Single-product rules** (`n_products == 1`) — the product and the lowest-index particle
-  within `blast_radius` are pushed apart along the line between them: a local blast.
+  within `blast_radius` are pushed apart along the line between them with impulses
+  `∓ I·û / m`: a local blast (the neighbor is pre-existing, so the *whole-system* momentum
+  is conserved).
 
-Both kicks are equal-and-opposite, so momentum is still conserved; `friction` is the
-entropy sink that keeps the injected energy from boiling the system.
+Both kicks are equal-and-opposite, so momentum is conserved under unequal masses too;
+`friction` is the entropy sink that keeps the injected energy from boiling the system (it
+defaults to `0`, so a released-energy system runs hot until it finds its own balance).
 
 **`max_firings`** — by default a rule fires at most once per tick, which decouples the
 reaction *rate* from reactant *abundance*. Setting `max_firings = N` lets it fire up to N
@@ -266,21 +284,26 @@ stdout and prints the summary line to stderr, so it pipes cleanly into a file.
 It asks for the number of **colors**, **sources**, **extra reactions**, and the **output
 file** (Enter accepts the default, invalid input re-prompts, EOF falls back to defaults;
 every other knob is randomized from sensible ranges). The output is a complete, valid
-`.toml` that round-trips through the config pipeline. Two properties are guaranteed by
+`.toml` that round-trips through the config pipeline. Three properties are guaranteed by
 construction:
 
 - **Reachability** — every non-source color can be produced by some chain of reactions
   starting from the source colors. (No color is "unreachable garbage".)
 - **Extinction** — every color, including sources, can be removed by some chain ending in
   a death rule (empty `products`). (No color piles up forever with no way out.)
+- **Mass-decreasing chemistry** — every reaction with products consumes more mass than it
+  produces (`Σ input mass > Σ output mass`), and `friction` is always `0.0`: mass is
+  "burned" into speed while momentum stays conserved.
 
 The generator builds a minimal "backbone" chain — root source → every non-source in order
 → a terminal death rule, plus each other source into the chain head — that forces both
 properties, then adds `--extra` random reactions on top (they can only add more
 production/death paths). Before returning, it **self-verifies**: the text is parsed back
-through the real config pipeline and both fixpoint checks are re-run, so a broken config
-is an internal error, never a written file. The generator's own seed only shapes the
-config text — the generated config runs as deterministically as a hand-written one.
+through the real config pipeline and all three checks are re-run (including that every
+rule is mass-decreasing — a drawn set of products that would grow mass is retried a few
+times and falls back to a death rule), so a broken config is an internal error, never a
+written file. The generator's own seed only shapes the config text — the generated config
+runs as deterministically as a hand-written one.
 
 Generated chemistry also follows one **shape rule**: there are no single-particle
 transformations. Every reaction consumes **at least two particles** (same color or
@@ -314,10 +337,12 @@ Each tick runs in a fixed order:
 5. **Collide** — touching particles stop and separate so they no longer overlap.
 6. **Transform** — reactions fire: each rule re-matches up to `max_firings` times per tick
    (a firing's products feed the next firing and later rules); the ingredients are consumed
-   and the products spawn at their midpoint, inheriting the reactants' momentum
-   (`v_share = P / n_products`); with `release_speed > 0`, multi-product rules recoil and
-   single-product rules blast their neighbors; a rule with empty `products` consumes its
-   ingredients and spawns nothing (death). See the transformations schema above.
+   and the products spawn at their midpoint, inheriting the reactants' mass-weighted
+   momentum (`v_share = P / M_out`, the center-of-mass velocity — momentum is conserved
+   exactly); with `release_speed > 0`, multi-product rules recoil and single-product rules
+   blast their neighbors with mass-weighted impulses (`±I·û/m`); a rule with empty
+   `products` consumes its ingredients and spawns nothing (death — the one place momentum
+   is discarded). See the transformations schema above.
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
 multiply that cadence without changing the physics. If the machine can't keep up, the

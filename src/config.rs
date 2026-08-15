@@ -138,6 +138,11 @@ pub(crate) struct RawParticle {
     pub(crate) color: Color,
     #[serde(default)]
     pub(crate) count: u32,
+    /// Per-color mass (`> 0`, finite); default `1.0`. Momentum is `m·v`, the
+    /// force step applies `a = F/m`, and transformations conserve the
+    /// mass-weighted momentum (see plan.md "Mass (weight) + momentum").
+    #[serde(default = "default_mass")]
+    pub(crate) mass: f32,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -217,7 +222,10 @@ fn default_repel() -> f32 {
     1.0
 }
 fn default_friction() -> f32 {
-    0.5
+    0.0
+}
+fn default_mass() -> f32 {
+    1.0
 }
 fn default_initial_speed() -> f32 {
     10.0
@@ -253,7 +261,10 @@ pub struct Config {
     /// Universal short-range repulsion strength (`repel * (d/min_radius - 1)`
     /// below `min_radius`).
     pub repel: f32,
-    /// Per-tick velocity damping in `[0, 1]`: `v *= 1 - friction`.
+    /// Per-tick velocity damping in `[0, 1]`: `v *= 1 - friction`. Defaults to
+    /// `0.0` (no damping) — friction is the entropy sink that dissipates
+    /// momentum, so with momentum as a first-class invariant the default turns
+    /// it off; an explicit value is still honored.
     pub friction: f32,
     /// Max random speed given to every initially-placed and source-emitted
     /// particle (world units per tick; random direction + magnitude in
@@ -267,6 +278,10 @@ pub struct Config {
     pub palette: Vec<Color>,
     /// Initial particle counts, parallel to `palette`.
     pub initial_counts: Vec<u32>,
+    /// Per-color masses (`> 0`), parallel to `palette`. Particles of a color
+    /// are identical, and the recording stores only `color_index`/`x`/`y`, so
+    /// mass is derived from the color and needs no recording change.
+    pub masses: Vec<f32>,
     pub sources: Vec<Source>,
     /// `attraction[a][b]`; a missing pair is `0.0`.
     pub attraction: Vec<Vec<f32>>,
@@ -422,8 +437,9 @@ impl Config {
         }
         let mut palette = Vec::with_capacity(raw.particles.len());
         let mut initial_counts = Vec::with_capacity(raw.particles.len());
+        let mut masses = Vec::with_capacity(raw.particles.len());
         let mut index_of: HashMap<Color, usize> = HashMap::with_capacity(raw.particles.len());
-        for p in &raw.particles {
+        for (i, p) in raw.particles.iter().enumerate() {
             if index_of.contains_key(&p.color) {
                 return Err(invalid(format!(
                     "duplicate particle color {} defined more than once",
@@ -433,6 +449,15 @@ impl Config {
             index_of.insert(p.color, palette.len());
             palette.push(p.color);
             initial_counts.push(p.count);
+            // Mass must be positive and finite: `F/m` with `m == 0` blows up,
+            // a negative mass reverses inertia, and `NaN` poisons state. The
+            // error names the color so a generated/hand-written config is
+            // debuggable (mirrors `particle_radius`'s validation).
+            let mass = positive_finite(
+                &format!("particles[{i}].mass ({})", p.color.to_hex()),
+                p.mass,
+            )?;
+            masses.push(mass);
         }
 
         // 12. Palette size: the recording format stores color indices as u16,
@@ -593,6 +618,7 @@ impl Config {
             workers,
             palette,
             initial_counts,
+            masses,
             sources,
             attraction,
             transformations,
@@ -616,13 +642,17 @@ impl fmt::Display for Config {
 
         writeln!(f, "palette:")?;
         for (i, &color) in self.palette.iter().enumerate() {
-            writeln!(
+            write!(
                 f,
                 "  [{}] {} x{}",
                 i,
                 color.to_hex(),
                 self.initial_counts[i]
             )?;
+            if self.masses[i] != 1.0 {
+                write!(f, " mass {}", self.masses[i])?;
+            }
+            writeln!(f)?;
         }
 
         if !self.sources.is_empty() {
@@ -837,12 +867,13 @@ color = "#ff0000"
         assert_eq!(cfg.min_radius, 20.0);
         assert_eq!(cfg.max_radius, 80.0);
         assert_eq!(cfg.repel, 1.0);
-        assert_eq!(cfg.friction, 0.5);
+        assert_eq!(cfg.friction, 0.0); // default: no damping (momentum is conserved)
         assert_eq!(cfg.initial_speed, 10.0);
         assert_eq!(cfg.force_scale, 1.0);
         assert_eq!(cfg.workers, 8); // missing key -> default
         assert_eq!(cfg.palette, vec![Color::parse("#ff0000").unwrap()]);
         assert_eq!(cfg.initial_counts, vec![0]);
+        assert_eq!(cfg.masses, vec![1.0]); // mass omitted -> default 1.0
         assert!(cfg.sources.is_empty());
         assert!(cfg.transformations.is_empty());
         assert_eq!(cfg.attraction, vec![vec![0.0]]);
@@ -1278,7 +1309,7 @@ attraction = {val}
         assert_eq!(cfg.min_radius, 20.0);
         assert_eq!(cfg.max_radius, 80.0);
         assert_eq!(cfg.repel, 1.0);
-        assert_eq!(cfg.friction, 0.5);
+        assert_eq!(cfg.friction, 0.0); // default flipped to 0.0 (was 0.5)
         assert_eq!(cfg.initial_speed, 10.0);
 
         let toml = "x_size = 10\ny_size = 10\nmin_radius = 5.0\nmax_radius = 30.0\nrepel = 0.0\nfriction = 1.0\ninitial_speed = 2.5\n\n[[particles]]\ncolor = \"#ff0000\"\n";
@@ -1371,7 +1402,11 @@ attraction = {val}
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
-            particles: vec![RawParticle { color, count: 1 }],
+            particles: vec![RawParticle {
+                color,
+                count: 1,
+                mass: 1.0,
+            }],
             sources: vec![],
             particles_attraction: vec![],
             particles_transformations: vec![],
@@ -1784,7 +1819,11 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
-            particles: vec![RawParticle { color, count: 1 }],
+            particles: vec![RawParticle {
+                color,
+                count: 1,
+                mass: 1.0,
+            }],
             sources: vec![],
             particles_attraction: vec![],
             particles_transformations: vec![RawTransformation {
@@ -1861,10 +1900,12 @@ quantity = 1
                 RawParticle {
                     color: a,
                     count: 500,
+                    mass: 2.5,
                 },
                 RawParticle {
                     color: b,
                     count: 700,
+                    mass: 1.0,
                 },
             ],
             sources: vec![RawSource {
@@ -1904,6 +1945,7 @@ quantity = 1
         assert_eq!(cfg.palette.len(), 2);
         assert_eq!(cfg.palette[0], a);
         assert_eq!(cfg.palette[1], b);
+        assert_eq!(cfg.masses, vec![2.5, 1.0]); // mass round-trips parallel to the palette
         assert_eq!(cfg.x_size, 600);
         assert_eq!(cfg.sources.len(), 1);
         assert_eq!(cfg.sources[0].vx, -2.5);
@@ -1935,7 +1977,11 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
-            particles: vec![RawParticle { color: a, count: 1 }],
+            particles: vec![RawParticle {
+                color: a,
+                count: 1,
+                mass: 1.0,
+            }],
             sources: vec![],
             particles_attraction: vec![],
             particles_transformations: vec![RawTransformation {
@@ -1979,5 +2025,86 @@ quantity = 1
         let cfg = Config::from_toml(toml).unwrap();
         assert_eq!(cfg.sources[0].vx, -2.5);
         assert_eq!(cfg.sources[0].vy, 3.25);
+    }
+
+    #[test]
+    fn mass_defaults_to_one_and_parses() {
+        // Omitted -> 1.0 (unit mass: momentum == velocity, a = F — bit-identical
+        // to the pre-mass behavior).
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.masses, vec![1.0, 1.0]);
+
+        // Explicit values, per color, parallel to the palette.
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\nmass = 2.5\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\nmass = 0.25\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.masses, vec![2.5, 0.25]);
+        assert_eq!(cfg.masses.len(), cfg.palette.len());
+    }
+
+    #[test]
+    fn mass_must_be_positive_finite() {
+        // Zero and negative masses are rejected by validation with a message
+        // naming the color (a zero mass would make F/m blow up, a negative one
+        // reverse inertia).
+        for val in ["0", "-1.0", "-0.001"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\n\n\
+                 [[particles]]\ncolor = \"#ff0000\"\nmass = {val}\n"
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for mass {val}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("mass") && err.to_string().contains("#ff0000"),
+                "error should name the field and color: {err}"
+            );
+        }
+
+        // The `toml` crate rejects non-finite literals at parse time, so the
+        // finiteness check is exercisable only via direct RawConfig construction.
+        let color = Color::parse("#ff0000").unwrap();
+        let base = RawConfig {
+            x_size: Some(10),
+            y_size: Some(10),
+            dt: 0.1,
+            particle_radius: 2.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.0,
+            initial_speed: 10.0,
+            force_scale: 1.0,
+            workers: 8,
+            particles: vec![RawParticle {
+                color,
+                count: 1,
+                mass: f32::NAN,
+            }],
+            sources: vec![],
+            particles_attraction: vec![],
+            particles_transformations: vec![],
+        };
+        let err = Config::resolve(base).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("mass"), "error: {err}");
+    }
+
+    #[test]
+    fn display_shows_non_unit_mass() {
+        // The palette line shows `mass` only when it differs from the default 1.0.
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\nmass = 3.0\n\n\
+                    [[particles]]\ncolor = \"#00ff00\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        let s = cfg.to_string();
+        assert!(s.contains("#ff0000 x0 mass 3"), "{s}");
+        assert!(!s.contains("#00ff00 x0 mass"), "{s}");
     }
 }

@@ -67,6 +67,7 @@ pub struct Config {
     pub workers: u32,                  // force + collision-detection chunk count, 1..=64 (default 8)
     pub palette: Vec<Color>,           // index == color index used everywhere
     pub initial_counts: Vec<u32>,      // parallel to palette
+    pub masses: Vec<f32>,              // per-color mass, parallel to palette (default 1.0, > 0)
     pub sources: Vec<Source>,
     pub attraction: Vec<Vec<f32>>,     // [a][b]; missing pair == 0.0
     pub transformations: Vec<Transformation>,
@@ -96,6 +97,7 @@ touches hex strings again.
 pub struct Particle {
     pub id: u64, pub color_index: u32,
     pub x: f32, pub y: f32, pub vx: f32, pub vy: f32,
+    pub is_source: bool,             // immortal source particle; never selected by transforms
 }
 pub struct Sim {
     cfg: Config,
@@ -144,7 +146,9 @@ the resolved `Config`:
   (`0` = particles start at rest); `force_scale` finite.
 - `workers` in `1..=64` (default 8). The cap bounds the accumulator memory
   (`W × n × 2 × 4` bytes); 64 covers any realistic machine.
-- At least one `[[particles]]`; colors unique.
+- At least one `[[particles]]`; colors unique; per-color `mass` finite `> 0` (default
+  `1.0`; a zero/negative mass would make `F/m` blow up or reverse inertia, and `NaN` would
+  poison state — rejected with an error naming the color).
 - `attraction` in `[-1, 1]`; pairs are symmetric and **first rule wins** for both exact and
   reversed duplicates.
 - Sources/attractions/transformations may only reference defined colors; `rate >= 0`;
@@ -177,7 +181,11 @@ emit → forces → integrate → wrap → collide → transform
    with `i` in its range and applies equal-and-opposite acceleration into its **own**
    accumulator `force_accs[k]` (full length `n`). The chunk buffers are disjoint, so
    parallel vs. serial execution is bit-identical; afterwards they are folded in fixed
-   chunk order (`accs[0] += accs[1] += …`), then `v += a * dt`. The only order-sensitive
+   chunk order (`accs[0] += accs[1] += …`), then `v += (a / m) * dt` — Newton's second
+   law, `a = F/m`, with the per-color config mass (a per-particle scalar division applied
+   once per particle **after** the fold, so chunking is untouched by the mass feature; at
+   `m == 1` it is bit-identical to `v += a * dt` because `x / 1.0 == x` exactly in IEEE).
+   The only order-sensitive
    operation is the serial fold, so the result depends on `workers` but never on rayon's
    pool size or scheduling. The pair body skips the `sqrt` for pairs beyond the squared
    range `max_radius²` and for coincident pairs; there is **no `attraction == 0` skip** —
@@ -231,12 +239,15 @@ inv_half_range = 2 / (max_radius − min_radius)
   magnitude is computed; `d == min_radius` sits at the repel/tent seam, value ≤ ~1 ulp of 0
   on well-separated radii).
 
-All particles have mass 1, so force is applied directly as acceleration. A particle never
-exerts force on itself; coincident pairs (`d == 0`) are skipped.
+**Mass** (per-color `m`, default 1): the accumulated force is an equal-and-opposite pair
+force, and the velocity update `a = F/m` makes momentum `p = m·v` conserved pair by pair —
+`Δp_i = m_i·(F/m_i)·dt = F·dt`, `Δp_j = −F·dt`. Heavier particles are pushed less (inertia).
+A particle never exerts force on itself; coincident pairs (`d == 0`) are skipped.
 
 **Friction** (`v *= 1 − friction` in `integrate`) dissipates energy every tick, so
-structures form and persist instead of staying a boiling gas. `friction == 0` disables it;
-`friction == 1` stops everything every tick (degenerate but legal).
+structures form and persist instead of staying a boiling gas. It **defaults to `0`** (the
+entropy sink is off so momentum survives); `friction == 1` stops everything every tick
+(degenerate but legal).
 
 ### Touch, collision, transformation
 
@@ -263,21 +274,29 @@ structures form and persist instead of staying a boiling gas. `friction == 0` di
 - **Empty `products` is death**: the matched ingredients vanish and nothing is spawned —
   their momentum is discarded (the mass sink that balances `[[sources]]`). Death fires take
   no `Rng` and ignore `release_speed`/`blast_radius`.
-- **Transformations are exothermic and momentum-conserving** (plan.md "Exothermic
-  transformations"):
-  - *Mechanism 1 (always on)* — products spawn with `v_share = P / n_products`, where `P`
-    is the consumed particles' total velocity summed in `selected` order and `n_products`
-    is the total product quantity. `n_products · v_share == P` exactly, so no COM drift.
-    No `Rng` draw.
+- **Transformations are exothermic and momentum-conserving** (plan.md "Mass (weight) +
+  momentum" §2.3; momentum is `p = m·v`):
+  - *Mechanism 1 (always on)* — products spawn with `v_share = P / M_out`, where `P` is the
+    consumed particles' total **mass-weighted** momentum `Σ m·v` summed in `selected`
+    order and `M_out` is the products' total mass. This is the reactants' center-of-mass
+    velocity: `M_out · v_share == P` mathematically (in f32, to within rounding
+    of the per-product `m_j · v_share` terms; exact when every mass is 1), so
+    total output momentum equals input
+    momentum for every firing and no COM drift is introduced. No `Rng` draw.
   - *Mechanism 2 (recoil)* — for `release_speed > 0` and `n_products >= 2`, the first two
-    products get `± release_speed·û` along `û = random_direction(&mut rng)` (rejection in
-    the unit disc, one `Rng` draw per firing — part of the determinism tuple, drawn after
-    `emit`'s draws). Further products keep only `v_share`.
+    products get **equal-and-opposite momentum impulses** `Δv_a = +I·û/m_a`,
+    `Δv_b = −I·û/m_b` along `û = random_direction(&mut rng)` (rejection in the unit disc,
+    one `Rng` draw per firing — part of the determinism tuple, drawn after `emit`'s
+    draws), where `I = release_speed` is the impulse magnitude. Net momentum change
+    `m_a·Δv_a + m_b·Δv_b = 0`; with all `m == 1` this is the old `± release_speed·û`
+    velocity kick exactly. Further products keep only `v_share`.
   - *Mechanism 3 (blast)* — for `release_speed > 0` and `n_products == 1`, the product and
     the **lowest-index** particle within `blast_radius` of the centroid (coincident
     `d2 == 0` candidates skipped, like the force step's coincident-pair skip) are pushed
-    apart along the geometric `wrap_delta` axis, equal-and-opposite. **No `Rng` draw**; with
-    no in-range neighbor (or `blast_radius == 0`) the energy is lost.
+    apart along the geometric `wrap_delta` axis with equal-and-opposite impulses
+    `Δv_product = −I·û/m`, `Δv_neighbor = +I·û/m'` (the neighbor is pre-existing, so the
+    whole-system momentum is conserved). **No `Rng` draw**; with no in-range neighbor (or
+    `blast_radius == 0`) the energy is lost.
 
 ## 6. Spatial hash
 
@@ -319,7 +338,10 @@ enforced structurally:
   a multi-product rule with `release_speed > 0`, in firing order `0..max_firings`).
   Nothing else is random — wall-clock, scheduling, and OS entropy never touch state.
   Configs with `release_speed == 0` on every rule draw no transform `Rng`, so their Rng
-  sequence is unchanged (only the `v_share` product velocity differs).
+  sequence is unchanged (only the `v_share` product velocity differs). **Mass is config
+  data, never sampled** — the mass feature adds no draws anywhere, and its divisions
+  (`a = F/m`, `v_share = P/M_out`, `±I·û/m`) are IEEE-deterministic per-particle scalars,
+  so `m == 1.0` configs are bit-identical to the pre-mass code.
 - **Stable order** — particles are a `Vec` in id order; ids only increase; `transform`
   removal is the sole reorder and is deterministic (descending index removal).
 - **No hash-map iteration** affects state — `HashMap`/`HashSet` are only used as lookups
@@ -364,7 +386,13 @@ Particle Life model + wrap_pos clamp landed, and again after the exothermic tran
 landed. **The reaction-rate plan ("Reaction-rate scaling") is *not* a one-time change**:
 `max_firings` defaults to `1` (the old single-firing body) and the golden config has no
 death rule, so every trajectory is byte-identical and the golden is untouched — only new
-configs that set `max_firings > 1` or use empty `products` behave differently.
+configs that set `max_firings > 1` or use empty `products` behave differently. **The mass
+feature (plan.md "Mass (weight) + momentum") is *not* a physics change at `m == 1`** — every
+formula reduces exactly to the pre-mass one — but its **`friction` default flip (`0.5` →
+`0.0`)** is: the golden config omits `friction`, so it resolves the new default and every
+trajectory shifts; the golden was re-captured from the post-mass tree (the change is
+friction-default, not mass — an explicit `friction = 0.5` copy reproduces the previous
+golden).
 
 ## 8. Recording format (`PTS1`, version 1)
 
@@ -440,8 +468,9 @@ particle-sim gen [--colors N] [--sources S] [--extra K] [--seed u64] [--out FILE
 - `play` reads + validates the recording, prints a summary, then opens the replay window.
 - `gen` asks for anything not given as a flag (Enter = default, EOF = defaults, invalid
   input re-prompts), generates a random-but-valid config whose chemistry is guaranteed
-  reachable (G1) and extinguishable (G2), self-verifies it, and writes the file (or prints
-  it for `--out -`). It never opens a window and never touches the sim runtime.
+  reachable (G1), extinguishable (G2), and **mass-decreasing (G3, with `friction` always
+  `0.0`)**, self-verifies all three, and writes the file (or prints it for `--out -`). It
+  never opens a window and never touches the sim runtime.
 
 ## 11. WebAssembly
 
@@ -501,7 +530,7 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Transformation | greedy mutual-within-`radius`, centroid spawn, feed-forward | Deterministic; correct across the seam; enables chains. |
 | Reaction radius | per-rule `radius`, default `min_radius` | The old hard-core touch condition silently never fired for multi-ingredient rules under universal repulsion (particles rest ~ `min_radius` apart, never `2·radius`). Defaulting the reaction distance to the rest distance makes life-like configs react by default; set `radius` explicitly only to pin a fixed small distance. |
 | Transform schema | `ingredients`/`products` lists (each `{ particle, quantity }`; `ingredients` non-empty, `products` may be **empty** = death) + optional `release_speed`/`blast_radius` (>= 0, default 0), `radius` (>= 0, default `min_radius`), `max_firings` (>= 1, default 1); `result`/`particles` removed | Multi-product reactions (decay, split) need a product list; the energy knobs are per-rule; the mass sink needs an empty-product form. Breaking TOML change (old keys don't parse). |
-| Transform energy | exothermic + momentum-conserving: products spawn with `v_share = P/n_products`; `release_speed > 0` adds recoil (multi-product, random axis, one `Rng` draw) or a blast (1-product, geometric axis, no draw) | Restores life-like motion through the *open* parts of the sim (sources in, friction out) instead of copying Particle Life's non-reciprocal "walking" trick — forces stay Newtonian and momentum stays exactly conserved; a closed system with friction still relaxes to a crystal, but sources + exothermic transforms keep entropy flowing (plan.md "Exothermic transformations"). One-time deterministic output change (golden re-captured). |
+| Transform energy | exothermic + momentum-conserving: products spawn with `v_share = P/M_out` (mass-weighted momentum over total product mass — the reactants' center-of-mass velocity); `release_speed > 0` adds **equal-and-opposite momentum impulses** (recoil: `Δv = ±I·û/m` on the first two products, one `Rng` draw; blast: `Δv = ∓I·û/m` against the lowest-index in-range neighbor, no draw) | Restores life-like motion through the *open* parts of the sim (sources in, friction out) instead of copying Particle Life's non-reciprocal "walking" trick — forces stay Newtonian and momentum stays exactly conserved (now under unequal masses too: `m_a·Δv_a + m_b·Δv_b = 0`); a closed system with friction still relaxes to a crystal, but sources + exothermic transforms keep entropy flowing (plan.md "Mass (weight) + momentum"). `I·û/1 = I·û`, so mass-1 configs are unchanged. One-time deterministic output change (golden re-captured). |
 | Reaction rate | per-rule `max_firings` cap (default 1), re-running the greedy match per firing with within-rule feed-forward | The old "at most once per tick" decoupled rate from abundance, so there was no stable equilibrium to tune to (rate ∝ concentration is the negative feedback that self-balances populations). Default 1 is byte-identical (no golden change); `max_firings > 1` is opt-in and O(k·n) per rule per tick. |
 | Death | empty `products` = consume the ingredients and spawn nothing (no `Rng`, energy knobs ignored) | Total count could only grow (sources + splits in, capped fusion out) — the fuel pile-up seen while tuning `config.toml`. Death is the mass sink that balances sources; momentum is discarded by design ("death-with-blast" annihilation is a non-goal, revisit if wanted). |
 | Mobile source particles | each `[[sources]]` entry is a **real, immortal particle** (`is_source`) of its color: placed at `(x, y)` with config velocity `vx`/`vy`, it participates in forces/integrate/wrap/collide like any particle and keeps emitting at `rate` from its live position; `transform` never selects it (no rule can consume or delete a source) | A stationary emitter is a point of eternal "magic"; making it a particle lets sources drift, be herded by the chemistry, and leave trails, while "can't be deleted" keeps the mass inflow guaranteed. `vx`/`vy` are the velocity vector (no trig in the resolved config — cross-machine determinism). Sources draw no `Rng` (velocity is config, not sampled), so the draw order is unchanged. One-time deterministic output change for configs **with sources** (golden re-captured; source-free configs are bit-identical). |
@@ -519,3 +548,6 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Cell size | two grids: force `max(max_radius, 2·radius)`; collision touch-sized, capped 512 cells/axis | One hash can't serve both steps efficiently; two instances keep both rebuilds reallocation-free. |
 | Window | `Window::new` not `#[macroquad::main]` | Headless must open no window. |
 | wasm | headless core + canvas, no macroquad | Browser demo without duplicating physics; entropy avoided via explicit seeds. |
+| Mass (inertia) | per-color `mass` (`[[particles]] mass`, default `1.0`, validated `> 0` finite), resolved into `Config.masses`; the force step applies `a = F/m` after the chunk fold; transforms conserve **mass-weighted** momentum (`v_share = P/M_out`, impulses `±I·û/m`) | Momentum becomes a first-class invariant (`p = m·v`): heavier particles are pushed less and Newton's third law conserves momentum exactly, pair by pair and firing by firing. Mass is per color (particles of a color are identical; the recording stores only `color_index`/`x`/`y`), so no format change. `m = 1.0` is bit-identical to the pre-mass code (`x/1.0 == x` exactly) — no gratuitous output change. Mass is config data, never sampled: no new `Rng` draws (plan.md "Mass (weight) + momentum"). |
+| Friction default | `friction` default `0.5` → `0.0` | Friction is the entropy sink that dissipates momentum; with momentum as a first-class invariant the default turns it off (users can still set it explicitly). One-time trajectory change for every config that *omits* `friction` (including the golden — re-captured; the change is friction-default, not mass). |
+| Generator mass-decreasing chemistry (G3) | `gen` always emits `friction = 0.0` and only **mass-decreasing** rules (`Σ input mass > Σ output mass`): sources share `src_mass = U[2,4]`, `m(n_0) = U[0.25, 2·src_mass)`, the chain is non-increasing (`× U[0.6,0.95]`, floor `0.25`), extras retry ≤ 5× and fall back to death; `all_mass_decreasing` self-checked in `generate` | The mass feature turns mass into speed ("mass → energy" chemistry) while momentum stays conserved — so a generated world is guaranteed not to gain mass from thin air (the backbone catalyst rules would otherwise violate the invariant). Retries + death fallback keep termination and G1/G2 intact. One-time change to generated configs for a given seed (draw order moved: masses are drawn after the shuffle). |
