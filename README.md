@@ -91,6 +91,7 @@ TOML scoping would otherwise attach them to that table.
 | `initial_speed` | float | `10.0` | Max random speed for initially-placed and source-emitted particles (random direction + magnitude in `[0, initial_speed]`). `0` starts everything at rest. |
 | `force_scale` | float | `1.0` | Global multiplier on all forces (including the repulsion). |
 | `workers` | int | `8` | Thread chunks for the force step and collision detection (`1..=64`). Part of the determinism tuple: changing it changes the output for configs with attraction (see below). |
+| `spawn_grace` | int | `1` | How many ticks a **newborn** particle (source emission *or* transform product) must survive before it can react. `1` (default) = inert in its birth tick, eligible from the next (the classic 1-tick grace); `0` = no grace (react in the birth tick); `N` = born tick `T`, first eligible tick `T+N`. Initial-placement particles and sources are born mature and react from tick 1. Pure sim-internal counter: adds **no Rng draws** and is never recorded. |
 
 ### `[[particles]]` — the colors
 
@@ -111,6 +112,7 @@ recording format stores only `color_index`/`x`/`y`, so mass needs no recording c
 | `x`, `y` | float | *(required)* | Initial position. |
 | `rate` | float | *(required)* | Particles emitted per tick (fractional rates accumulate). |
 | `vx`, `vy` | float | `0.0` | Initial velocity (world units per tick), i.e. the source's speed + direction as a vector. |
+| `spawn_radius` | float | `0.0` | Uniform square jitter on each spawned particle's position (`(dx, dy) ∈ [-spawn_radius, +spawn_radius)²`, torus-wrapped) so a batch is not a coincident stack at the source. `0` (default) spawns exactly at the source and draws **no Rng**; purely visual polish, not a reaction-avoidance mechanism. |
 
 A source is a **real particle** of its color: it sits at `(x, y)`, moves with velocity
 `(vx, vy)`, and is pushed around by the same forces, collisions, and blasts as everything
@@ -120,6 +122,21 @@ never select it as an ingredient, so no rule — including a death rule — can 
 delete it. `vx`/`vy` are the velocity vector directly (speed = `√(vx²+vy²)`, direction =
 `atan2(vy, vx)`); they're used instead of a speed + angle so no floating-point trig enters
 the resolved config, keeping the cross-machine determinism guarantee intact.
+
+**Spawn grace.** Every particle carries an **age** (complete ticks survived), and a
+particle may not react until it is `spawn_grace` ticks old (top-level key, default `1`).
+A particle born during tick `T` — a source emission *or* a transform product — is born
+`age 0` and is **inert in its birth tick**, first becoming eligible in tick `T +
+spawn_grace`. Initial-placement particles and sources are born **mature** (`age =
+spawn_grace`) so they react from tick 1. The default `1` is bit-identical to the earlier
+tick-start snapshot grace (the golden pins it). This stops the "source die-off": a stack
+of coincident spawns no longer reacts (and dies) the same tick they appear. The trade-offs:
+`spawn_grace = 0` opts into react-in-the-birth-tick; `N` delays reactions `N` ticks (a
+rate-1 source feeding a death rule accumulates a visible cloud of `rate × spawn_grace`
+particles before they die on schedule — a cohort die-off at the boundary, not a smooth
+decay); a transformation chain `A → B → C` advances one hop per `spawn_grace` ticks.
+`spawn_radius` additionally breaks up the coincident pile with a small jitter, but it is
+**not** what stops the die-off and is deliberately not sized to exceed a reaction `radius`.
 
 ### `[[particles-attraction]]` — the forces
 
@@ -329,7 +346,8 @@ a portion of it.
 Each tick runs in a fixed order:
 
 1. **Emit** — sources (themselves immortal particles) spawn particles at their current
-   position.
+   position (plus an optional per-source `spawn_radius` square jitter). Newborns start with
+   `age 0`, so with the default `spawn_grace = 1` they are inert until the next tick.
 2. **Forces** — every particle sums the attraction/repulsion of nearby particles (using a
    spatial hash, never comparing all pairs) and updates its velocity. This step is split
    across `workers` threads, each accumulating into its own buffer, then folded in a fixed
@@ -337,16 +355,20 @@ Each tick runs in a fixed order:
 3. **Integrate** — particles move.
 4. **Wrap** — toroidal wrapping.
 5. **Collide** — touching particles stop and separate so they no longer overlap.
-6. **Transform** — reactions fire: every non-source particle is a reaction center, visited
+6. **Transform** — reactions fire over the tick's entry snapshot, gated by the **spawn
+   grace**: every non-source particle with `age >= spawn_grace` in the snapshot is a
+   reaction center, visited
    once in id order, and the first matching rule consumes it (exhaustive, one firing per
    center — at most one per tick per particle); products spawn at the reactants' midpoint
-   and are inert until the next tick, so chains advance one hop per tick; the products
+   with `age 0` and are inert until `spawn_grace` ticks have passed, so chains advance one
+   hop per `spawn_grace` ticks; the products
    inherit the reactants' mass-weighted momentum (`v_share = P / M_out`, the
    center-of-mass velocity — momentum is conserved exactly); with `release_speed > 0`,
    multi-product rules recoil and single-product rules blast their neighbors with
    mass-weighted impulses (`±I·û/m`); a rule with empty `products` consumes its ingredients
-   and spawns nothing (death — the one place momentum is discarded). See the transformations
-   schema above.
+   and spawns nothing (death — the one place momentum is discarded). After the transform,
+   every particle's `age` is incremented by one (before the tick counter advances). See the
+   transformations schema above.
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
 multiply that cadence without changing the physics. If the machine can't keep up, the

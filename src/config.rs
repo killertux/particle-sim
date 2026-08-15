@@ -122,6 +122,17 @@ pub(crate) struct RawConfig {
     pub(crate) force_scale: f32,
     #[serde(default = "default_workers")]
     pub(crate) workers: u32,
+    /// Reaction eligibility delay (ticks) for particles born during the run
+    /// (source emissions and transform products): a particle may not react
+    /// until it is `spawn_grace` ticks old. `1` (default) = the classic 1-tick
+    /// grace (born tick T, first eligible tick T+1 — bit-identical to the
+    /// shipped tick-start snapshot grace); `0` = no grace (react in the birth
+    /// tick); `N` = born tick T, first eligible tick T+N. Initial placement
+    /// particles and sources are born **mature** (`age = spawn_grace`) so they
+    /// react from tick 1. A pure sim-internal counter: no `Rng` draws, no
+    /// recording change (plan.md "Configurable spawn grace").
+    #[serde(default = "default_spawn_grace")]
+    pub(crate) spawn_grace: u32,
     #[serde(default)]
     pub(crate) particles: Vec<RawParticle>,
     #[serde(default)]
@@ -161,6 +172,14 @@ pub(crate) struct RawSource {
     pub(crate) vx: f32,
     #[serde(default)]
     pub(crate) vy: f32,
+    /// Uniform square jitter applied to each spawned particle's position
+    /// (`(dx, dy) ∈ [-spawn_radius, +spawn_radius)²`, torus-wrapped), so a
+    /// batch is not a coincident stack at the source. `0` (default) = exact
+    /// position spawn and **no `Rng` draw** (plan.md "Source spawn grace +
+    /// spacing"); opt-in visual polish, deliberately not a reaction-avoidance
+    /// mechanism.
+    #[serde(default)]
+    pub(crate) spawn_radius: f32,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -231,6 +250,9 @@ fn default_force_scale() -> f32 {
 fn default_workers() -> u32 {
     8
 }
+fn default_spawn_grace() -> u32 {
+    1
+}
 
 // ---------------------------------------------------------------------------
 // Resolved types
@@ -267,6 +289,15 @@ pub struct Config {
     /// tuple: changing it changes the output for configs with attraction
     /// (see ARCHITECTURE.md §7).
     pub workers: u32,
+    /// Reaction eligibility delay (ticks) for newborn particles (source
+    /// emissions and transform products): a particle may not react until it is
+    /// `spawn_grace` ticks old. Default `1` (the classic 1-tick grace: born
+    /// tick T, first eligible tick T+1); `0` = no grace (react in the birth
+    /// tick); `N` = `N`-tick delay. Initial placement particles and sources
+    /// are born mature (`age = spawn_grace`) so they react from tick 1. A pure
+    /// sim-internal counter — no `Rng` draws, never recorded (plan.md
+    /// "Configurable spawn grace").
+    pub spawn_grace: u32,
     pub palette: Vec<Color>,
     /// Initial particle counts, parallel to `palette`.
     pub initial_counts: Vec<u32>,
@@ -296,6 +327,11 @@ pub struct Source {
     /// every other particle.
     pub vx: f32,
     pub vy: f32,
+    /// Uniform square jitter on each spawned particle's position
+    /// (`[-spawn_radius, +spawn_radius)²`, torus-wrapped); `0.0` = exact
+    /// position spawn and no `Rng` draw (plan.md "Source spawn grace +
+    /// spacing").
+    pub spawn_radius: f32,
 }
 
 /// A particle → particle conversion rule: consumes `ingredients` (greedy,
@@ -516,6 +552,10 @@ impl Config {
             }
             let vx = finite(&format!("sources[{i}].vx"), s.vx)?;
             let vy = finite(&format!("sources[{i}].vy"), s.vy)?;
+            let spawn_radius = non_negative_finite(
+                &format!("sources[{i}] ({}): spawn_radius", s.particle.to_hex()),
+                s.spawn_radius,
+            )?;
             sources.push(Source {
                 color_index,
                 x: s.x,
@@ -523,6 +563,7 @@ impl Config {
                 rate: s.rate,
                 vx,
                 vy,
+                spawn_radius,
             });
         }
 
@@ -603,6 +644,11 @@ impl Config {
             initial_speed,
             force_scale,
             workers,
+            // `spawn_grace` is a u32, so no validation is needed: it cannot be
+            // negative, `0` is legal ("no grace" — react in the birth tick),
+            // and `1` is the default (the classic 1-tick grace, bit-identical
+            // to the shipped tick-start snapshot).
+            spawn_grace: raw.spawn_grace,
             palette,
             initial_counts,
             masses,
@@ -626,6 +672,9 @@ impl fmt::Display for Config {
         writeln!(f, "initial speed:   {}", self.initial_speed)?;
         writeln!(f, "force scale:     {}", self.force_scale)?;
         writeln!(f, "workers:         {}", self.workers)?;
+        if self.spawn_grace != 1 {
+            writeln!(f, "spawn grace:     {}", self.spawn_grace)?;
+        }
 
         writeln!(f, "palette:")?;
         for (i, &color) in self.palette.iter().enumerate() {
@@ -655,6 +704,9 @@ impl fmt::Display for Config {
                 )?;
                 if s.vx != 0.0 || s.vy != 0.0 {
                     write!(f, " v ({}, {})", s.vx, s.vy)?;
+                }
+                if s.spawn_radius != 0.0 {
+                    write!(f, " spawn_radius {}", s.spawn_radius)?;
                 }
                 writeln!(f)?;
             }
@@ -1255,6 +1307,36 @@ attraction = {val}
     }
 
     #[test]
+    fn spawn_grace_defaults_to_one() {
+        // Missing key -> 1 (the classic 1-tick grace, bit-identical to the
+        // shipped tick-start snapshot grace).
+        let toml = "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        assert_eq!(Config::from_toml(toml).unwrap().spawn_grace, 1);
+    }
+
+    #[test]
+    fn spawn_grace_explicit_and_zero_legal() {
+        // Explicit 8 -> 8; 0 -> 0 (legal: "no grace" — react in the birth
+        // tick). Display shows `spawn grace` only when != 1.
+        let toml =
+            "x_size = 10\ny_size = 10\nspawn_grace = 8\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.spawn_grace, 8);
+        assert!(cfg.to_string().contains("spawn grace:     8"), "{}", cfg);
+
+        let toml =
+            "x_size = 10\ny_size = 10\nspawn_grace = 0\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.spawn_grace, 0);
+        assert!(cfg.to_string().contains("spawn grace:     0"), "{}", cfg);
+
+        // The default (1) is omitted from the summary.
+        let toml = "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert!(!cfg.to_string().contains("spawn grace"), "{}", cfg);
+    }
+
+    #[test]
     fn workers_out_of_range_is_rejected() {
         // Out-of-range values are rejected by validation (ConfigError::Invalid).
         for val in ["0", "65", "1000"] {
@@ -1386,6 +1468,7 @@ attraction = {val}
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
+            spawn_grace: 1,
             particles: vec![RawParticle {
                 color,
                 count: 1,
@@ -1412,6 +1495,7 @@ attraction = {val}
                 rate: 1.0,
                 vx: 0.0,
                 vy: 0.0,
+                spawn_radius: 0.0,
             }],
             ..base.clone()
         })
@@ -1427,6 +1511,7 @@ attraction = {val}
                 rate: f32::INFINITY,
                 vx: 0.0,
                 vy: 0.0,
+                spawn_radius: 0.0,
             }],
             ..base.clone()
         })
@@ -1443,6 +1528,7 @@ attraction = {val}
                 rate: 1.0,
                 vx: 0.0,
                 vy: 0.0,
+                spawn_radius: 0.0,
             };
             if key == "vx" {
                 s.vx = f32::NAN;
@@ -1762,6 +1848,7 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
+            spawn_grace: 1,
             particles: vec![RawParticle {
                 color,
                 count: 1,
@@ -1838,6 +1925,7 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
+            spawn_grace: 8,
             particles: vec![
                 RawParticle {
                     color: a,
@@ -1857,6 +1945,7 @@ quantity = 1
                 rate: 1.5,
                 vx: -2.5,
                 vy: 3.0,
+                spawn_radius: 4.0,
             }],
             particles_attraction: vec![RawAttraction {
                 particle_a: a,
@@ -1881,6 +1970,8 @@ quantity = 1
         let text = toml::to_string(&raw).expect("raw config should serialize");
         // Color serializes as its lowercase "#rrggbb" hex string.
         assert!(text.contains("color = \"#abcdef\""), "{text}");
+        assert!(text.contains("spawn_radius = 4.0"), "{text}");
+        assert!(text.contains("spawn_grace = 8"), "{text}");
 
         let cfg = Config::from_toml(&text).expect("serialized config should re-parse");
         assert_eq!(cfg.palette.len(), 2);
@@ -1888,9 +1979,11 @@ quantity = 1
         assert_eq!(cfg.palette[1], b);
         assert_eq!(cfg.masses, vec![2.5, 1.0]); // mass round-trips parallel to the palette
         assert_eq!(cfg.x_size, 600);
+        assert_eq!(cfg.spawn_grace, 8); // round-trips through serialization
         assert_eq!(cfg.sources.len(), 1);
         assert_eq!(cfg.sources[0].vx, -2.5);
         assert_eq!(cfg.sources[0].vy, 3.0);
+        assert_eq!(cfg.sources[0].spawn_radius, 4.0); // round-trips through serialization
         assert_eq!(cfg.attraction[0][1], 0.5);
         let t = &cfg.transformations[0];
         assert_eq!(t.ingredients[0].quantity, 2);
@@ -1917,6 +2010,7 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
+            spawn_grace: 1,
             particles: vec![RawParticle {
                 color: a,
                 count: 1,
@@ -1964,6 +2058,88 @@ quantity = 1
         let cfg = Config::from_toml(toml).unwrap();
         assert_eq!(cfg.sources[0].vx, -2.5);
         assert_eq!(cfg.sources[0].vy, 3.25);
+    }
+
+    #[test]
+    fn spawn_radius_defaults_to_zero() {
+        // Omitted -> 0.0 (exact-position spawn, no jitter, no Rng draw).
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 5.0\ny = 5.0\nrate = 1.0\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.sources[0].spawn_radius, 0.0);
+
+        // Explicit value.
+        let toml = "x_size = 10\ny_size = 10\n\n\
+                    [[particles]]\ncolor = \"#ff0000\"\n\n\
+                    [[sources]]\nparticle = \"#ff0000\"\nx = 5.0\ny = 5.0\nrate = 1.0\nspawn_radius = 4.0\n";
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.sources[0].spawn_radius, 4.0);
+    }
+
+    #[test]
+    fn spawn_radius_rejects_negative_and_nonfinite() {
+        // Negative values are rejected by validation with a message naming the
+        // source/color.
+        for val in ["-1", "-0.5"] {
+            let toml = format!(
+                "x_size = 10\ny_size = 10\n\n\
+                 [[particles]]\ncolor = \"#ff0000\"\n\n\
+                 [[sources]]\nparticle = \"#ff0000\"\nx = 5.0\ny = 5.0\nrate = 1.0\nspawn_radius = {val}\n"
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for spawn_radius {val}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("spawn_radius") && err.to_string().contains("#ff0000"),
+                "error should name the field and color: {err}"
+            );
+        }
+
+        // The `toml` crate rejects non-finite literals at parse time, so the
+        // finiteness check is exercisable only via direct RawConfig construction.
+        let color = Color::parse("#ff0000").unwrap();
+        let base = RawConfig {
+            x_size: Some(10),
+            y_size: Some(10),
+            dt: 0.1,
+            particle_radius: 2.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.0,
+            initial_speed: 10.0,
+            force_scale: 1.0,
+            workers: 8,
+            spawn_grace: 1,
+            particles: vec![RawParticle {
+                color,
+                count: 1,
+                mass: 1.0,
+            }],
+            sources: vec![],
+            particles_attraction: vec![],
+            particles_transformations: vec![],
+        };
+        for bad in [f32::NAN, f32::INFINITY] {
+            let err = Config::resolve(RawConfig {
+                sources: vec![RawSource {
+                    particle: color,
+                    x: 0.0,
+                    y: 0.0,
+                    rate: 1.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    spawn_radius: bad,
+                }],
+                ..base.clone()
+            })
+            .unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)));
+            assert!(err.to_string().contains("spawn_radius"), "error: {err}");
+        }
     }
 
     #[test]
@@ -2021,6 +2197,7 @@ quantity = 1
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 8,
+            spawn_grace: 1,
             particles: vec![RawParticle {
                 color,
                 count: 1,

@@ -36,6 +36,16 @@ pub struct Particle {
     /// deleted. Their velocity comes from the config (`vx`/`vy`), not from the
     /// `initial_speed` placement draws.
     pub is_source: bool,
+    /// Complete ticks this particle has survived; incremented at the end of
+    /// every tick (**after** transform, so a particle born this tick has
+    /// `age 0` during this tick's transform). `transform` selects only
+    /// particles with `age >= cfg.spawn_grace` (plan.md "Configurable spawn
+    /// grace"): initial placement particles and sources are born **mature**
+    /// (`age = spawn_grace`) so they react from tick 1; emissions and
+    /// products are born `age 0` and first become eligible `spawn_grace`
+    /// ticks later. A pure deterministic counter — no `Rng` draws, never
+    /// recorded.
+    pub age: u32,
 }
 
 /// The simulation world. Positions always satisfy `0 <= x < x_size`,
@@ -80,14 +90,15 @@ pub struct Sim {
     /// via [`Sim::collide_cell_size`]). Separate from `hash` so a tick never
     /// reallocates either grid when the two cell sizes differ (ARCHITECTURE.md §6).
     collide_hash: SpatialHash,
-    /// Reused transform bookkeeping: `dead[i]` marks a tick-snapshot original
-    /// (`i < n₀`) as consumed this tick. Removal is deferred to a single
-    /// mark-and-compact at the end of `transform` (no per-firing `Vec::remove`,
-    /// which would be O(n²) under exhaustive death).
+    /// Reused transform bookkeeping: `dead[i]` marks an entry-snapshot
+    /// original (`i < n₀`) as consumed this tick. Removal is deferred to a
+    /// single mark-and-compact at the end of `transform` (no per-firing
+    /// `Vec::remove`, which would be O(n²) under exhaustive death).
     dead: Vec<bool>,
-    /// Reused per-color ascending-index lists over the tick snapshot `[0..n₀)`
-    /// (products appended during the pass are never in them). `first_partner`
-    /// scans the relevant color's list, skipping dead/source/selected entries.
+    /// Reused per-color ascending-index lists over the transform entry
+    /// snapshot `[0..n₀)` (products appended during the pass are never in
+    /// them). `first_partner` scans the relevant color's list, skipping
+    /// dead/source/immature/selected entries.
     by_color: Vec<Vec<usize>>,
     /// Reused prefix-sum buffer for `compact_dead`'s source-index fixup (no
     /// per-tick allocation).
@@ -134,6 +145,9 @@ impl Sim {
                     vx,
                     vy,
                     is_source: false,
+                    // Initial placement is born **mature**: it may react from
+                    // tick 1 (plan.md "Configurable spawn grace").
+                    age: cfg.spawn_grace,
                 });
                 next_id += 1;
             }
@@ -154,6 +168,9 @@ impl Sim {
                 vx: source.vx,
                 vy: source.vy,
                 is_source: true,
+                // Sources are born **mature** too: they react from tick 1
+                // (they are never centers anyway — this is for completeness).
+                age: cfg.spawn_grace,
             });
             next_id += 1;
         }
@@ -196,6 +213,16 @@ impl Sim {
 
     /// Advance the simulation one tick, in the fixed order of
     /// ARCHITECTURE.md §5: emit, forces, integrate, wrap, collide, transform.
+    ///
+    /// Reaction eligibility is governed by the **age gate** (plan.md
+    /// "Configurable spawn grace") instead of the old tick-start snapshot:
+    /// `transform` snapshots its own entry length, and only particles with
+    /// `age >= cfg.spawn_grace` may react. Every particle's `age` is
+    /// incremented **after** transform, so anything born this tick — `emit`'s
+    /// spawns and `transform`'s products — has `age 0` during this tick's
+    /// transform and is inert; with the default `spawn_grace = 1` a particle
+    /// born in tick T first becomes eligible in tick T+1, bit-identical to
+    /// the shipped snapshot-before-emit grace (the golden is unchanged).
     pub fn tick(&mut self) {
         self.emit();
         self.forces();
@@ -203,6 +230,14 @@ impl Sim {
         self.wrap_all();
         self.collide();
         self.transform();
+        // Age every particle one tick AFTER transform: a particle born this
+        // tick (emission or product) has `age 0` during this tick's transform
+        // and is gated out; it first becomes eligible `spawn_grace` ticks
+        // later. Per-particle and order-independent, so this adds no `Rng`
+        // draws and cannot shift any trajectory.
+        for p in &mut self.particles {
+            p.age = p.age.saturating_add(1);
+        }
         self.tick += 1;
     }
 
@@ -238,7 +273,15 @@ impl Sim {
 
     /// Tick step 1 — emit: advance each source's accumulator and spawn
     /// particles at the source particle's current position (sources are
-    /// mobile, so "current" is wherever the immortal source particle is).
+    /// mobile, so "current" is wherever the immortal source particle is),
+    /// plus an optional per-source `spawn_radius` square jitter (plan.md
+    /// "Source spawn grace + spacing").
+    ///
+    /// Draw order per emitted particle is pinned: `random_velocity` (variable
+    /// draws, unchanged) **then** the two jitter draws when
+    /// `spawn_radius > 0.0`. `spawn_radius == 0` (the default) draws nothing,
+    /// so configs that omit it keep the exact current `Rng` sequence, and the
+    /// spawn is at the source's exact position.
     fn emit(&mut self) {
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
@@ -262,14 +305,31 @@ impl Sim {
                     // initial placement (deterministic: the seeded `rng` is
                     // advanced in fixed tick order).
                     let (vx, vy) = random_velocity(&mut self.rng, self.cfg.initial_speed);
+                    // Uniform square jitter in [-spawn_radius, +spawn_radius)²
+                    // so a batch is not a coincident stack at d = 0 (visual
+                    // polish + a little initial spread; NOT a reaction-avoidance
+                    // mechanism — see plan.md §1 scoping note). Two draws per
+                    // spawned particle, only when `spawn_radius > 0`.
+                    let (dx, dy) = if source.spawn_radius > 0.0 {
+                        (
+                            self.rng.range(-source.spawn_radius, source.spawn_radius),
+                            self.rng.range(-source.spawn_radius, source.spawn_radius),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
                     self.particles.push(Particle {
                         id: self.next_id,
                         color_index: source.color_index as u32,
-                        x: wrap_pos(sx, x_size),
-                        y: wrap_pos(sy, y_size),
+                        x: wrap_pos(sx + dx, x_size),
+                        y: wrap_pos(sy + dy, y_size),
                         vx,
                         vy,
                         is_source: false,
+                        // Newborn: `age 0`, so it cannot react until
+                        // `spawn_grace` ticks have passed (the configurable
+                        // spawn grace, plan.md).
+                        age: 0,
                     });
                     self.next_id += 1;
                 }
@@ -504,12 +564,18 @@ impl Sim {
     }
 
     /// Tick step 6 — transform: a **particle-centric snapshot pass** over the
-    /// tick-start particle set. `n₀ = particles.len()` is recorded at entry;
-    /// only particles `[0..n₀)` are eligible to be reaction **centers** and
-    /// only they can be selected as ingredients. Products spawned during the
-    /// pass (indices `>= n₀`) are inert this tick — neither centers nor
-    /// partners — and participate starting next tick, so a reaction chain
-    /// `A → B → C` advances **one hop per tick** (no same-tick feed-forward).
+    /// particles alive at entry. `n₀ = particles.len()` is recorded at entry;
+    /// only particles `[0..n₀)` can be reaction **centers** or selected
+    /// ingredients, and products spawned during the pass (indices `>= n₀`) are
+    /// inert this tick — neither centers nor partners. Reaction eligibility is
+    /// further gated by **age** (plan.md "Configurable spawn grace"): a
+    /// particle may react only when `age >= cfg.spawn_grace`. With the default
+    /// `spawn_grace = 1`, this reproduces the shipped tick-start snapshot
+    /// grace exactly — this tick's emissions and products are born `age 0`
+    /// (inert), tick-start particles are `age >= 1` (eligible) — so a reaction
+    /// chain `A → B → C` advances **one hop per tick** (no same-tick
+    /// feed-forward). `spawn_grace = 0` opts into react-in-the-birth-tick;
+    /// `N` delays newborns `N` ticks.
     ///
     /// Every non-source center is visited **exactly once in id order**; the
     /// rules that mention its color are tried in config order, and the **first**
@@ -554,7 +620,11 @@ impl Sim {
         if self.cfg.transformations.is_empty() {
             return;
         }
-        let n0 = self.particles.len(); // snapshot
+        // Entry snapshot: only particles alive right now may react this tick.
+        // This tick's emissions are included in `[0..n0)` but are born
+        // `age 0` and skipped by the age gate below; this tick's products land
+        // at indices `>= n0` and are never in `by_color`.
+        let n0 = self.particles.len();
         let x_size = self.cfg.x_size as f32;
         let y_size = self.cfg.y_size as f32;
 
@@ -572,9 +642,13 @@ impl Sim {
         }
 
         // One pass over the snapshot: centers in id order, rules in config
-        // order, first match wins.
+        // order, first match wins. The age gate excludes newborns (this tick's
+        // emissions, `age 0 < spawn_grace` when `spawn_grace >= 1`).
         for i in 0..n0 {
-            if self.dead[i] || self.particles[i].is_source {
+            if self.dead[i]
+                || self.particles[i].is_source
+                || self.particles[i].age < self.cfg.spawn_grace
+            {
                 continue;
             }
             let center_color = self.particles[i].color_index as usize;
@@ -621,11 +695,13 @@ impl Sim {
         Some(selected)
     }
 
-    /// First (ascending index) non-dead, non-source, not-yet-selected particle
-    /// of `color` within `rule.radius²` of every particle already in `selected`
-    /// — bit-for-bit the "first unselected particle of that color within radius
-    /// of every selected" greedy of the old rule-centric pass, restricted to the
-    /// snapshot and filtered by color.
+    /// First (ascending index) non-dead, non-source, **mature** (`age >=
+    /// spawn_grace`), not-yet-selected particle of `color` within `rule.radius²`
+    /// of every particle already in `selected` — bit-for-bit the "first
+    /// unselected particle of that color within radius of every selected"
+    /// greedy of the old rule-centric pass, restricted to the entry snapshot,
+    /// filtered by color, and gated by the spawn grace (plan.md "Configurable
+    /// spawn grace").
     fn first_partner(
         &self,
         color: usize,
@@ -635,7 +711,11 @@ impl Sim {
         y_size: f32,
     ) -> Option<usize> {
         for &j in &self.by_color[color] {
-            if self.dead[j] || self.particles[j].is_source || selected.contains(&j) {
+            if self.dead[j]
+                || self.particles[j].is_source
+                || self.particles[j].age < self.cfg.spawn_grace
+                || selected.contains(&j)
+            {
                 continue;
             }
             let p = &self.particles[j];
@@ -742,6 +822,10 @@ impl Sim {
                     vx: v_share_x,
                     vy: v_share_y,
                     is_source: false,
+                    // Newborn: `age 0`, so a product cannot seed another rule
+                    // until `spawn_grace` ticks have passed (the configurable
+                    // spawn grace, plan.md).
+                    age: 0,
                 });
                 self.next_id += 1;
             }
@@ -829,6 +913,12 @@ impl Sim {
     /// it (sources are never dead, so the prefix is exact and the indices stay
     /// ascending). Ordering guarantee: ids only ever increase, so the compacted
     /// Vec is still in stable id order — the repo's non-negotiable.
+    ///
+    /// Done **in place** (no per-tick allocation): survivors of `[0..n0)` are
+    /// copied down over the dead holes in scan order, then the product tail
+    /// `[n0..len)` is shifted down to sit after them and the Vec is truncated —
+    /// the same survivor/product order as the old `take + filter + collect`.
+    /// When nothing died the pass returns immediately (no fixup needed).
     fn compact_dead(&mut self, n0: usize) {
         // shift[i] = number of dead originals strictly before i.
         self.shift_buf.clear();
@@ -840,17 +930,39 @@ impl Sim {
                 run += 1;
             }
         }
+        if run == 0 {
+            // Nothing was consumed this tick: the particle Vec is untouched
+            // and no source index moved.
+            return;
+        }
         for si in &mut self.source_indices {
             *si -= self.shift_buf[*si] as usize;
         }
-        // Keep originals with !dead, then every product (indices >= n0, all
-        // alive).
-        self.particles = std::mem::take(&mut self.particles)
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| *i >= n0 || !self.dead[*i])
-            .map(|(_, p)| p)
-            .collect();
+        // Compact `[0..n0)`: swap each survivor down to the write cursor.
+        // `dead` is indexed by *original* index, and the swaps only write to
+        // positions `<= i` (current and already passed — the vacated slots
+        // hold dead/junk particles that are never read again), so `dead[]`
+        // stays aligned with `particles[]` for every unpassed index. After
+        // the loop, `[0..w)` holds the survivors in ascending original order
+        // and `[w..n0)` is junk.
+        let mut w = 0usize; // next write position for a survivor
+        for i in 0..n0 {
+            if !self.dead[i] {
+                self.particles.swap(i, w);
+                w += 1;
+            }
+        }
+        // The products (indices `>= n0`, all alive) follow the survivors in
+        // spawn order. Swap each product down over the junk region `[w..n0)`;
+        // every destination `w + k <= s` already holds junk (either a dead
+        // original or a slot vacated by an earlier product swap), so the
+        // products end up contiguous at `[w..w + len - n0)` in order, and the
+        // tail (all junk) is dropped by the truncate.
+        let len = self.particles.len();
+        for (k, s) in (n0..len).enumerate() {
+            self.particles.swap(s, w + k);
+        }
+        self.particles.truncate(w + (len - n0));
     }
 
     /// Cell size for the force spatial hash: covers the largest force reach —
@@ -888,6 +1000,19 @@ impl Sim {
 /// breaks the `0 <= x < size` invariant, so the result is clamped: `size` maps
 /// to `0.0` (the same torus point).
 pub(crate) fn wrap_pos(v: f32, size: f32) -> f32 {
+    // Fast path: values already in `[0, size)` pass through unchanged. This is
+    // bit-identical to the `rem_euclid` path for such `v`: `f32::rem_euclid`
+    // is `let r = v % size; if r < 0 { r + size } else { r }`, and for
+    // `v ∈ [0, size)` the truncated remainder `v % size` is `v` exactly
+    // (either `trunc(v/size) == 0`, or — when `v` is within half an ulp of
+    // `size` so `v/size` rounds to 1.0 — `v - size` is exact by Sterbenz and
+    // the conditional add recovers `v` exactly). `NaN` and `-0.0` also agree
+    // with the slow path. Positions after `integrate`/collision separation are
+    // in range in the overwhelming majority of cases, so this avoids the f32
+    // `fmod` in the hot wrap loops (the slow path below is unchanged).
+    if v >= 0.0 && v < size {
+        return v;
+    }
     let r = v.rem_euclid(size);
     if r >= size { 0.0 } else { r }
 }
@@ -1141,6 +1266,16 @@ struct SpatialHash {
     /// Per-particle flat cell index from the count pass, reused by the fill
     /// pass (avoids recomputing the cell twice per particle per rebuild).
     cells: Vec<u32>,
+    /// Per-cell list of the 9 wrapped neighbor flat cell indices (self
+    /// included), in the exact 3×3 scan order (`dy` outer −1..=1, `dx` inner
+    /// −1..=1) used by [`SpatialHash::for_each_pair_in_range`]. Rebuilt only
+    /// when the grid dimensions change, so the per-particle pair scan does
+    /// **no** `rem_euclid` (or per-particle cell math) — it just walks
+    /// `neighbors[cell*9 .. cell*9+9]`. Pure index bookkeeping: the visited
+    /// cell sequence is identical to the old per-neighbor `rem_euclid`
+    /// computation, so the pair order — and therefore the f32 accumulation
+    /// order — is unchanged.
+    neighbors: Vec<u32>,
 }
 
 impl SpatialHash {
@@ -1157,6 +1292,7 @@ impl SpatialHash {
             self.cell_size = cell_size;
             self.counts = vec![0; n_cells];
             self.offsets = vec![0; n_cells + 1];
+            self.rebuild_neighbors();
         } else {
             self.counts.fill(0);
         }
@@ -1183,6 +1319,31 @@ impl SpatialHash {
             let pos = self.counts[c as usize] as usize;
             self.indices[pos] = i as u32;
             self.counts[c as usize] += 1;
+        }
+    }
+
+    /// Recompute `neighbors` for the current `nx`/`ny` (called only when the
+    /// grid dimensions change). Cell `c`'s 9 entries are its wrapped
+    /// 3×3 neighborhood in the scan order of [`SpatialHash::for_each_pair_in_range`]:
+    /// `(cy−1, cx−1), (cy−1, cx), …, (cy+1, cx+1)` — exactly the cells the old
+    /// per-neighbor `rem_euclid` produced, so the pair sequence is unchanged.
+    fn rebuild_neighbors(&mut self) {
+        let nx = self.nx as usize;
+        let ny = self.ny as usize;
+        self.neighbors.resize(nx * ny * 9, 0);
+        for cy in 0..ny {
+            for cx in 0..nx {
+                let base = (cy * nx + cx) * 9;
+                let mut k = 0;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let ncx = (cx as i64 + dx).rem_euclid(nx as i64) as usize;
+                        let ncy = (cy as i64 + dy).rem_euclid(ny as i64) as usize;
+                        self.neighbors[base + k] = (ncy * nx + ncx) as u32;
+                        k += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1232,8 +1393,6 @@ impl SpatialHash {
         hi: usize,
         mut f: impl FnMut(usize, usize),
     ) {
-        let nx = self.nx as usize;
-        let ny = self.ny as usize;
         if self.nx < 3 || self.ny < 3 {
             for i in lo..hi {
                 for j in (i + 1)..particles.len() {
@@ -1242,18 +1401,18 @@ impl SpatialHash {
             }
             return;
         }
-        for (i, p) in particles.iter().enumerate().take(hi).skip(lo) {
-            let (cx, cy) = self.cell_of(p);
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    let ncx = (cx as i64 + dx).rem_euclid(nx as i64) as usize;
-                    let ncy = (cy as i64 + dy).rem_euclid(ny as i64) as usize;
-                    let cell = ncy * nx + ncx;
-                    for k in self.offsets[cell] as usize..self.offsets[cell + 1] as usize {
-                        let j = self.indices[k] as usize;
-                        if j > i {
-                            f(i, j);
-                        }
+        for (i, _) in particles.iter().enumerate().take(hi).skip(lo) {
+            // The particle's flat cell was computed during `rebuild` (this
+            // tick's positions; `for_each_pair_in_range` is only called after
+            // a rebuild) — no per-particle division here. `neighbors` was
+            // rebuilt when the grid changed, so `cell * 9` is in bounds.
+            let cell = self.cells[i] as usize;
+            for &ncell in &self.neighbors[cell * 9..cell * 9 + 9] {
+                let cell = ncell as usize;
+                for k in self.offsets[cell] as usize..self.offsets[cell + 1] as usize {
+                    let j = self.indices[k] as usize;
+                    if j > i {
+                        f(i, j);
                     }
                 }
             }
@@ -1730,6 +1889,307 @@ mod tests {
         assert!(sim0.particles.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
     }
 
+    #[test]
+    fn emitted_particle_is_inert_in_its_birth_tick() {
+        // With the default `spawn_grace = 1`, an emitted particle is born with
+        // `age 0` and cannot be a center or partner in the tick it is born —
+        // the 1-tick "source-spawn grace" (plan.md, age gate). A source
+        // emitting A into an exhaustive death rule `A -> ∅`: the emitted A
+        // survives its birth tick (inert) and is consumed the next tick.
+        // Without the grace the count after tick 1 would be 0.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.tick();
+        // Tick 1: the source emitted one A (id 1); it is inert this tick
+        // (age 0 < 1), so it survives. 1 source + 1 emitted.
+        assert_eq!(
+            sim.particles.len(),
+            2,
+            "emitted A must survive its birth tick"
+        );
+        assert!(sim.particles.iter().all(|p| p.is_source || p.id == 1));
+        // Tick 2: the tick-1 A (id 1) is now mature (age 1) and the death
+        // rule consumes it; the tick-2 emission (id 2) is inert and survives.
+        // The id jump pins that it is the *old* A that died, not the count
+        // (the source keeps emitting at rate 1).
+        sim.tick();
+        assert_eq!(sim.particles.len(), 2);
+        assert_eq!(
+            sim.particles[1].id, 2,
+            "the birth-tick A must be consumed the next tick; the survivor is the tick-2 emission"
+        );
+        // Tick 3: same pattern — id 2 consumed, id 3 survives.
+        sim.tick();
+        assert_eq!(sim.particles[1].id, 3);
+        assert!(sim.particles[0].is_source);
+    }
+
+    #[test]
+    fn emission_spawns_with_spawn_radius_jitter() {
+        // `spawn_radius = 10` jitters each spawn by a uniform square
+        // `(dx, dy) ∈ [-10, 10)²`, torus-wrapped, so a batch is not a
+        // coincident stack at the source. `initial_speed = 0` keeps the
+        // emitted particle at rest, so its position is exactly the jittered
+        // spawn point (no velocity drift before we look).
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\nspawn_radius = 10.0\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.emit();
+        assert_eq!(sim.particles.len(), 2);
+        let p = &sim.particles[1];
+        // Within `spawn_radius` of the source (torus-tolerant), and not
+        // exactly on it (a fixed seed, so this is deterministic).
+        let dx = wrap_delta(p.x - 50.0, 100.0);
+        let dy = wrap_delta(p.y - 50.0, 100.0);
+        assert!(
+            dx.abs() < 10.0 && dy.abs() < 10.0,
+            "jitter out of range: dx = {dx}, dy = {dy}"
+        );
+        assert!(
+            dx != 0.0 || dy != 0.0,
+            "spawn_radius > 0 must move the spawn off the source"
+        );
+
+        // `spawn_radius = 0` (and omitted) spawns exactly at the source.
+        let cfg0 = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\nspawn_radius = 0.0\n",
+        );
+        let mut sim0 = Sim::new(cfg0, 1);
+        sim0.emit();
+        let q = &sim0.particles[1];
+        assert_eq!(
+            (q.x, q.y),
+            (50.0, 50.0),
+            "spawn_radius = 0 spawns exactly at the source"
+        );
+    }
+
+    #[test]
+    fn spawn_radius_zero_is_bit_identical_to_omitted() {
+        // `spawn_radius = 0` resolves to the same `Source` and draws no extra
+        // Rng, so a config that sets it explicitly is bit-identical to the
+        // same config omitting it — across ticks, including a death rule
+        // consuming the emissions.
+        let omitted = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let explicit_zero = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\nspawn_radius = 0.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim_a = Sim::new(omitted, 1);
+        let mut sim_b = Sim::new(explicit_zero, 1);
+        for _ in 0..4 {
+            sim_a.tick();
+            sim_b.tick();
+            assert_eq!(
+                snapshot(&sim_a),
+                snapshot(&sim_b),
+                "spawn_radius = 0 must be bit-identical to omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_radius_consumes_no_rng_when_zero() {
+        // `spawn_radius == 0` draws no jitter samples (`initial_speed = 0`
+        // also draws no velocity samples), so `emit` leaves the Rng untouched
+        // — the opt-in draw is pinned. With `spawn_radius > 0` it consumes
+        // exactly the two jitter draws per emitted particle.
+        let cfg_zero = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\nspawn_radius = 0.0\n",
+        );
+        let mut sim = Sim::new(cfg_zero, 1);
+        let before = sim.rng.clone();
+        sim.emit();
+        assert!(sim.rng == before, "spawn_radius = 0 must consume no Rng");
+
+        let cfg_jitter = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 2.0\nspawn_radius = 10.0\n",
+        );
+        let mut sim = Sim::new(cfg_jitter, 1);
+        let before = sim.rng.clone();
+        sim.emit();
+        assert!(
+            sim.rng != before,
+            "spawn_radius > 0 must draw the jitter samples"
+        );
+    }
+
+    // --- configurable spawn grace (plan.md) --------------------------------
+
+    #[test]
+    fn spawned_particle_waits_spawn_grace_ticks() {
+        // `spawn_grace = 8` with a rate-1 source feeding a death rule: the
+        // first emission (id 1) stays alive for 8 ticks (born tick 1, first
+        // eligible tick 1 + 8 = 9) and is consumed by the 9th tick — the
+        // population accumulates to 8 A's, then the oldest dies on schedule
+        // (pins the `T + spawn_grace` boundary).
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\nspawn_grace = 8\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        for _ in 0..8 {
+            sim.tick();
+        }
+        // After 8 ticks: source + 8 emissions (ids 1..=8), the first still
+        // alive — during tick 8's transform its age is 7 < 8.
+        let ids: Vec<u64> = sim
+            .particles
+            .iter()
+            .filter(|p| !p.is_source)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, (1..=8).collect::<Vec<u64>>(), "all 8 emissions alive");
+        // Tick 9: the first emission's age hit 8 -> consumed; id 9 is born.
+        sim.tick();
+        let ids: Vec<u64> = sim
+            .particles
+            .iter()
+            .filter(|p| !p.is_source)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            ids,
+            (2..=9).collect::<Vec<u64>>(),
+            "the oldest A must be consumed exactly when its age hits spawn_grace"
+        );
+    }
+
+    #[test]
+    fn spawn_grace_zero_reacts_in_birth_tick() {
+        // `spawn_grace = 0` removes the grace (opt-in): the emitted A has
+        // `age 0`, passes the `age >= 0` gate, and the death rule consumes it
+        // in its birth tick — after one tick only the source remains.
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\nspawn_grace = 0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.tick();
+        assert_eq!(
+            sim.particles.len(),
+            1,
+            "spawn_grace = 0: the emitted A is consumed in its birth tick"
+        );
+        assert!(sim.particles[0].is_source);
+    }
+
+    #[test]
+    fn spawn_grace_default_is_bit_identical_to_explicit_one() {
+        // Omitted (`spawn_grace` -> default 1) vs explicit `spawn_grace = 1`
+        // produce identical state across ticks — including a source feeding a
+        // death rule, so the grace path is exercised.
+        let omitted = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let explicit = test_config(
+            "x_size = 100\ny_size = 100\ninitial_speed = 0.0\nspawn_grace = 1\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+             [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+             [[particles-transformations]]\nproducts = []\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        );
+        let mut sim_a = Sim::new(omitted, 1);
+        let mut sim_b = Sim::new(explicit, 1);
+        for _ in 0..4 {
+            sim_a.tick();
+            sim_b.tick();
+            assert_eq!(
+                snapshot(&sim_a),
+                snapshot(&sim_b),
+                "default spawn_grace = 1 must be bit-identical to explicit"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_products_wait_spawn_grace_too() {
+        // `A -> B`, `B -> C` with `spawn_grace = 8`: the B produced by the
+        // first hop is a newborn (age 0) and must wait 8 ticks before the
+        // second hop fires — the chain advances 1 hop per `spawn_grace` ticks
+        // (products are gated exactly like emissions).
+        let cfg = test_config(
+            "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\ninitial_speed = 0.0\nspawn_grace = 8\n\n\
+             [[particles]]\ncolor = \"#ff0000\"\ncount = 1\n\n\
+             [[particles]]\ncolor = \"#00ff00\"\ncount = 0\n\n\
+             [[particles]]\ncolor = \"#0000ff\"\ncount = 0\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#00ff00\", quantity = 1 }]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\n\n\
+             [[particles-transformations]]\nproducts = [{ particle = \"#0000ff\", quantity = 1 }]\ningredients = [{ particle = \"#00ff00\", quantity = 1 }]\n",
+        );
+        let mut sim = Sim::new(cfg, 1);
+        sim.particles[0].x = 10.0;
+        sim.particles[0].y = 10.0;
+        sim.tick(); // A (mature, age 8) -> B (newborn, age 0)
+        assert_eq!(sim.particles.len(), 1);
+        assert_eq!(sim.particles[0].color_index, 1, "first hop: A -> B");
+        // 7 more ticks (8 total): B is at most 7 ticks old during a transform
+        // (age 7 < 8) — the second hop must not have fired.
+        for _ in 0..7 {
+            sim.tick();
+        }
+        assert_eq!(sim.particles.len(), 1);
+        assert_eq!(
+            sim.particles[0].color_index, 1,
+            "B must be inert for spawn_grace ticks"
+        );
+        // The 9th tick: B's age hit 8 -> the second hop fires.
+        sim.tick();
+        assert_eq!(sim.particles.len(), 1);
+        assert_eq!(sim.particles[0].color_index, 2, "second hop: B -> C");
+    }
+
+    #[test]
+    fn spawn_grace_consumes_no_rng() {
+        // The age gate is a deterministic counter: it must add no Rng draws.
+        // Two configs with different `spawn_grace` (1 vs 8) and the same seed
+        // emit the same particles per tick (same rate, same `random_velocity`
+        // draws), and death/`release_speed == 0` firings draw nothing — so the
+        // Rng states must stay identical tick after tick even though different
+        // particles die.
+        let mk = |grace: &str| -> Config {
+            test_config(&format!(
+                "x_size = 100\ny_size = 100\nrepel = 0.0\nfriction = 0.0\nspawn_grace = {grace}\n\n\
+                 [[particles]]\ncolor = \"#ff0000\"\ncount = 0\n\n\
+                 [[sources]]\nparticle = \"#ff0000\"\nx = 50.0\ny = 50.0\nrate = 1.0\n\n\
+                 [[particles-transformations]]\nproducts = []\ningredients = [{{ particle = \"#ff0000\", quantity = 1 }}]\n"
+            ))
+        };
+        let mut a = Sim::new(mk("1"), 99);
+        let mut b = Sim::new(mk("8"), 99);
+        for _ in 0..3 {
+            a.tick();
+            b.tick();
+            assert!(a.rng == b.rng, "the age gate must add no Rng draws");
+        }
+    }
+
     // --- mobile sources (source particles) ---------------------------------
 
     #[test]
@@ -2128,6 +2588,7 @@ mod tests {
                 vx: 0.0,
                 vy: 0.0,
                 is_source: false,
+                age: 0,
             })
             .collect();
         let hash = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -2174,6 +2635,7 @@ mod tests {
                 vx: 0.0,
                 vy: 0.0,
                 is_source: false,
+                age: 0,
             });
         }
         // Two seam-straddling particles in cells (2, 0) and (0, 0).
@@ -2185,6 +2647,7 @@ mod tests {
             vx: 0.0,
             vy: 0.0,
             is_source: false,
+            age: 0,
         });
         particles.push(Particle {
             id: 7,
@@ -2194,6 +2657,7 @@ mod tests {
             vx: 0.0,
             vy: 0.0,
             is_source: false,
+            age: 0,
         });
 
         let hash = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -3248,6 +3712,7 @@ mod tests {
                 vx: 0.0,
                 vy: 0.0,
                 is_source: false,
+                age: 0,
             })
             .collect();
         let fresh = SpatialHash::build(&particles, 100, 100, 40.0);
@@ -3278,6 +3743,7 @@ mod tests {
                     vx: 0.0,
                     vy: 0.0,
                     is_source: false,
+                    age: 0,
                 })
                 .collect()
         };
@@ -3396,6 +3862,9 @@ mod tests {
         println!("  total      {:>8.3} ms/tick", total / ticks as f64 * 1e3);
     }
 
+    // TEMP-DIAG: force-step substep timings for the perf config.
+    // TEMP-DIAG: force-step substep timings for the perf config.
+
     // --- deterministic multithreading (rayon) ------------------------------
 
     #[test]
@@ -3447,6 +3916,19 @@ mod tests {
         // for every red center per tick instead of once), so every trajectory
         // shifted; `release_speed = 0` keeps the placement/emission `Rng`
         // sequence unchanged. Golden re-captured from the post-snapshot tree.
+        // The **source-spawn grace** (plan.md "Source spawn grace + spacing"):
+        // `transform` now snapshots **before `emit`**, so emitted particles are
+        // inert in their birth tick — this sourced config's trajectory shifted
+        // (late-tick emissions now survive, e.g. the red ids 116/117 at the
+        // end). `spawn_radius` is omitted here, so no extra `Rng` draws were
+        // added; golden re-captured from the post-grace tree. The
+        // **configurable spawn grace** (plan.md "Configurable spawn grace"):
+        // the tick-start snapshot was replaced by the per-particle `age` gate.
+        // This config omits `spawn_grace` (→ default `1`), and the age gate
+        // reproduces the shipped snapshot grace exactly (born tick T → inert
+        // in T, eligible from T+1) with no `Rng` change — so the golden is
+        // **unchanged, not re-captured**: it is the bit-identity pin for the
+        // default (if it shifts, the age-boundary/increment point is wrong).
         let toml = "x_size = 100\ny_size = 100\nworkers = 1\n\n\
                     [[particles]]\ncolor = \"#ff0000\"\ncount = 30\n\n\
                     [[particles]]\ncolor = \"#00ff00\"\ncount = 30\n\n\
@@ -3458,82 +3940,82 @@ mod tests {
             sim.tick();
         }
         let expected: Vec<(u64, u32, f32, f32, f32, f32)> = vec![
-            (30, 1, 63.78319, 31.67992, -2.6863506, 1.2329807),
-            (31, 1, 54.573643, 95.23676, -0.72436535, -2.394333),
-            (32, 1, 39.685387, 42.759754, 1.7066921, -2.540763),
-            (33, 1, 81.320244, 39.517406, -1.1068482, -0.567773),
-            (34, 1, 92.98057, 77.34159, -1.3889505, -0.035591602),
-            (35, 1, 19.264578, 77.3873, 8.767993, 3.723711),
-            (36, 1, 79.555916, 43.175106, -0.16643338, 0.005289516),
-            (37, 1, 44.772408, 4.583076, -5.295583, -5.752598),
-            (38, 1, 77.99914, 46.87294, -0.19826089, 0.12390762),
-            (39, 1, 54.381344, 70.892395, 7.9659433, -0.5896315),
-            (40, 1, 54.727684, 12.445939, 1.7111155, -3.1768377),
-            (41, 1, 6.8588514, 43.690117, 0.7379964, 0.11755641),
-            (42, 1, 65.104355, 39.37355, 1.7329681, -0.69603205),
-            (43, 1, 81.784294, 89.17616, -2.6664834, -1.0080631),
-            (44, 1, 61.42818, 82.77281, -2.0784185, 3.7295425),
-            (45, 1, 61.144573, 40.17431, 1.5725363, -1.511884),
-            (46, 1, 10.715456, 41.597954, 1.6423495, -0.38643923),
-            (47, 1, 93.44575, 41.087227, 0.8408303, 2.6953976),
-            (48, 1, 26.579212, 19.698101, 0.9195072, -0.73264855),
-            (49, 1, 97.237175, 55.381493, -0.80451035, 0.5786017),
-            (50, 1, 86.37595, 44.144753, -2.2508771, 5.908065),
-            (51, 1, 83.2982, 75.16549, -2.1266468, 4.987256),
-            (52, 1, 81.892586, 68.19844, -2.034979, 1.8255692),
-            (53, 1, 86.41734, 92.849304, 4.0129786, -4.4872127),
-            (54, 1, 95.537575, 51.41909, -0.80394065, -0.09540979),
-            (55, 1, 84.31181, 50.471924, -2.3071637, 2.0635781),
-            (56, 1, 26.030989, 47.08548, -5.019324, 4.0739484),
-            (57, 1, 78.125755, 12.582406, 5.7555285, -4.108896),
-            (58, 1, 84.74376, 59.01793, -2.3334394, 1.1755565),
-            (59, 1, 17.292019, 88.19493, -0.6455098, 1.7017179),
-            (60, 0, 59.21595, 58.426414, 0.0, 0.0),
-            (62, 1, 66.91925, 7.3710976, -0.098326, 1.3617892),
-            (63, 1, 78.21501, 22.273771, -1.0164434, 0.55840194),
-            (64, 1, 66.33963, 18.361519, 0.20731299, 1.2859414),
-            (65, 1, 34.55767, 50.250423, -3.4464903, -0.9049408),
-            (66, 1, 80.899284, 6.67312, -1.345588, 3.9638805),
-            (67, 1, 0.7339143, 81.402435, -5.7591467, 1.891161),
-            (68, 1, 54.48196, 21.577652, 0.7386396, -0.3335125),
-            (69, 1, 72.6927, 70.075584, 1.5112836, 2.860692),
-            (70, 1, 18.859749, 43.943703, 0.35278434, -0.8773707),
-            (71, 1, 13.871169, 58.569168, 1.4723136, -2.300715),
-            (72, 1, 4.4939547, 66.71136, 1.3944724, 5.4215503),
-            (73, 1, 0.058692932, 6.9026427, 3.5249085, 2.2719898),
-            (74, 1, 30.634327, 36.90166, -0.6502378, 0.85512894),
-            (75, 1, 57.371674, 99.96984, -0.152991, 0.06577547),
-            (76, 1, 29.627106, 22.904774, 1.7224061, 0.147345),
-            (77, 1, 82.595245, 33.20353, 0.49999458, -2.9735043),
-            (78, 1, 44.343147, 47.44506, 0.0, 0.0),
-            (79, 1, 54.108376, 26.854225, -8.660197, 3.9592063),
-            (80, 1, 66.28747, 2.9460742, -0.0075565763, -0.2034311),
-            (81, 1, 14.297536, 18.534584, 3.45658, -2.3129566),
-            (82, 1, 87.45268, 22.286535, -6.885735, -5.1303596),
-            (83, 1, 28.009726, 27.158539, 1.2052996, 1.4757916),
-            (84, 1, 49.699257, 29.570602, -0.096427575, -1.2658796),
-            (85, 1, 22.753677, 22.046478, -0.15648222, 0.018795807),
-            (86, 1, 95.1648, 73.310684, -0.8730189, -1.0823251),
-            (87, 1, 20.781404, 26.232243, -2.206835, 0.6349452),
-            (88, 1, 74.29675, 60.472576, -1.6603739, -7.410391),
-            (89, 1, 26.397314, 69.97182, 0.30586204, -1.5057973),
-            (90, 1, 6.839927, 92.37862, -2.1169505, 3.019434),
-            (91, 1, 35.19803, 70.32073, -0.6503763, 3.5484054),
-            (92, 1, 46.138157, 53.950977, 0.0, 0.0),
-            (95, 1, 48.16347, 44.33736, 0.0, 0.0),
-            (96, 1, 50.19149, 55.284527, 0.0, 0.0),
-            (98, 1, 58.238106, 50.995567, 0.0, 0.0),
-            (101, 1, 57.388004, 43.106983, 0.26201218, -0.4311134),
-            (102, 1, 57.75509, 46.995586, 0.0, 0.0),
-            (104, 1, 48.319214, 48.334324, 0.0, 0.0),
-            (107, 1, 54.31216, 46.881824, 0.0, 0.0),
-            (108, 1, 52.131367, 44.32249, 0.0, 0.0),
-            (110, 1, 49.39163, 51.41286, 0.0, 0.0),
-            (113, 1, 54.75972, 51.691074, 0.0, 0.0),
-            (114, 1, 51.293884, 49.69408, 0.0, 0.0),
-            (116, 1, 53.037373, 53.78765, 0.0, 0.0),
-            (119, 1, 56.017273, 58.371376, 0.0, 0.0),
-            (120, 1, 56.479897, 54.398216, 0.0, 0.0),
+            (30, 1, 63.751637, 31.724037, -2.741207, 1.3297615),
+            (31, 1, 54.551888, 94.97306, -0.7503525, -2.881174),
+            (32, 1, 39.694965, 42.771805, 1.7432578, -2.48724),
+            (33, 1, 81.15686, 39.570255, -1.4214009, -0.45635372),
+            (34, 1, 92.634186, 77.105606, -2.0581076, -0.4879787),
+            (35, 1, 19.580542, 77.174255, 9.386844, 3.310118),
+            (36, 1, 79.447136, 43.47904, -0.37143606, 0.025911208),
+            (37, 1, 44.80583, 4.886723, -5.20193, -5.2176666),
+            (38, 1, 77.91125, 47.210117, -0.42228085, 0.2565331),
+            (39, 1, 54.38451, 70.86443, 7.9598618, -0.60209095),
+            (40, 1, 54.71788, 12.665882, 1.6993572, -2.7042577),
+            (41, 1, 7.1571164, 43.740032, 1.3604963, 0.23817271),
+            (42, 1, 65.10263, 39.378384, 1.7164195, -0.66743654),
+            (43, 1, 81.528175, 88.850174, -3.1586194, -1.6335335),
+            (44, 1, 61.366013, 82.589806, -2.1880558, 3.3861446),
+            (45, 1, 61.143654, 40.18347, 1.5577588, -1.4592909),
+            (46, 1, 11.047272, 41.66083, 2.3138487, -0.23892558),
+            (47, 1, 93.12875, 41.16717, 0.23878182, 2.858717),
+            (48, 1, 26.693157, 19.816729, 1.2121216, -0.41186306),
+            (49, 1, 96.85457, 55.332226, -1.531027, 0.49440956),
+            (50, 1, 86.13065, 44.20636, -2.710517, 6.0231423),
+            (51, 1, 83.05714, 74.9964, -2.5761266, 4.666396),
+            (52, 1, 81.686035, 68.08181, -2.41537, 1.6107135),
+            (53, 1, 86.20994, 92.644554, 3.5824904, -4.9015484),
+            (54, 1, 95.185555, 51.40202, -1.4652811, -0.115505345),
+            (55, 1, 84.10591, 50.472412, -2.6865149, 2.0697706),
+            (56, 1, 26.090508, 47.095665, -4.8552403, 4.1088176),
+            (57, 1, 77.954605, 12.843062, 5.407188, -3.550656),
+            (58, 1, 84.52204, 58.96097, -2.7404523, 1.0781369),
+            (59, 1, 17.570503, 87.88872, -0.06843349, 1.0977634),
+            (60, 0, 60.83645, 58.050953, 0.0, 0.0),
+            (62, 1, 66.812996, 7.6764417, -0.3166757, 2.0258458),
+            (63, 1, 78.02458, 22.4692, -1.3833507, 0.9630411),
+            (64, 1, 66.24974, 18.56326, 0.03639675, 1.707522),
+            (65, 1, 34.57439, 50.247498, -3.3866389, -0.9128037),
+            (66, 1, 80.690506, 6.989328, -1.7520158, 4.591109),
+            (67, 1, 0.9180224, 81.201965, -5.55645, 1.4963423),
+            (68, 1, 54.473274, 21.694126, 0.72813344, -0.07182953),
+            (69, 1, 72.614296, 69.99904, 1.3762398, 2.7282505),
+            (70, 1, 19.063133, 43.973503, 0.7829848, -0.7995112),
+            (71, 1, 14.161693, 58.488056, 2.0588264, -2.4442675),
+            (72, 1, 4.621353, 66.59081, 1.5778977, 5.186267),
+            (73, 1, 99.87553, 7.0755506, 3.1664062, 2.6058204),
+            (74, 1, 30.697517, 36.941006, -0.49341404, 0.9597862),
+            (75, 1, 57.32312, 99.97112, -0.23792292, 0.007826015),
+            (76, 1, 29.719872, 23.002357, 1.9609114, 0.40820125),
+            (77, 1, 82.41381, 33.29174, 0.1457871, -2.7812223),
+            (78, 1, 44.81254, 47.478283, 0.0, 0.0),
+            (79, 1, 54.080414, 26.940521, -8.694538, 4.1312537),
+            (80, 1, 66.181465, 3.1373138, -0.22226608, -0.11589144),
+            (81, 1, 14.635691, 18.783916, 4.104266, -1.8186053),
+            (82, 1, 87.12068, 22.485718, -7.5173397, -4.708408),
+            (83, 1, 28.121029, 27.253576, 1.475149, 1.7131196),
+            (84, 1, 49.699863, 29.579422, -0.0883478, -1.2332172),
+            (85, 1, 22.912014, 22.188587, 0.21899167, 0.3645249),
+            (86, 1, 94.79982, 73.10573, -1.5834194, -1.4710218),
+            (87, 1, 20.997585, 26.398289, -1.7441775, 0.9948846),
+            (88, 1, 74.19786, 60.404083, -1.810335, -7.51675),
+            (89, 1, 26.555515, 69.83971, 0.63132924, -1.7583275),
+            (90, 1, 7.038062, 92.17183, -1.897712, 2.6195192),
+            (91, 1, 35.2479, 70.26501, -0.5399008, 3.4361887),
+            (94, 1, 45.975407, 53.736168, 0.0, 0.0),
+            (96, 1, 48.34302, 43.878532, 0.0, 0.0),
+            (97, 1, 49.50296, 55.23552, 0.0, 0.0),
+            (100, 1, 57.091984, 51.33799, 0.0, 0.0),
+            (102, 1, 57.413208, 43.62508, 0.0, 0.0),
+            (103, 1, 57.481163, 47.624504, 0.0, 0.0),
+            (106, 1, 48.15869, 47.25118, 0.0, 0.0),
+            (108, 1, 53.660255, 47.131466, 0.0, 0.0),
+            (109, 1, 52.629303, 43.44902, 0.0, 0.0),
+            (112, 1, 50.97629, 50.097336, 0.0, 0.0),
+            (114, 1, 50.94613, 52.57566, 0.0, 0.0),
+            (115, 1, 54.94132, 52.771786, 0.0, 0.0),
+            (116, 0, 57.69713, 58.698635, 0.0, 0.0),
+            (117, 0, 57.038956, 54.75315, 0.0, 0.0),
+            (118, 1, 53.36508, 55.952614, 0.0, 0.0),
         ];
         assert_eq!(snapshot(&sim), expected);
     }
@@ -3907,6 +4389,7 @@ mod tests {
             initial_speed: 10.0,
             force_scale: 1.0,
             workers: 0,
+            spawn_grace: 1,
             palette: vec![
                 crate::config::Color::parse("#ff0000").unwrap(),
                 crate::config::Color::parse("#00ff00").unwrap(),

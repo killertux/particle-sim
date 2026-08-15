@@ -9,6 +9,7 @@ friction = 0.0
 initial_speed = 2.5907474
 force_scale = 1.2402148
 workers = 8
+spawn_grace = 8
 
 [[particles]]
 color = "#febb87"

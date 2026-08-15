@@ -61,8 +61,13 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
 1. **Determinism is sacred.** Same config **including `workers`** + seed → byte-identical
    particle states at every tick, live or headless, any speed, any machine. The only
    randomness is `Rng` (seeded `ChaCha8Rng`), retained on the sim and drawn in a fixed
-   order: initial placement (position + velocity) in `Sim::new`, and the random velocity of
-   source-spawned particles in `emit`.
+   order: initial placement (position + velocity) in `Sim::new`, the random velocity of
+   source-spawned particles in `emit` (plus two `spawn_radius` jitter draws per spawned
+   particle when the source sets `spawn_radius > 0` — opt-in: `0`/omitted draws nothing),
+   and the transform recoil axis in `transform`. **The per-particle `age` counter adds no
+   draws** — it is a deterministic counter incremented once per tick after `transform`
+   (per-particle, order-independent), so the spawn-grace gate never touches the `Rng`
+   sequence (`spawn_grace_consumes_no_rng` pins it).
    - Particles live in a `Vec` in **stable id order** (ids only increase). Never reorder
      them except the documented `transform` removal.
    - Never iterate a `HashMap`/`HashSet` to decide state. Use only as a lookup keyed by
@@ -155,7 +160,9 @@ only).
   colors unique; particle `mass > 0` finite (default `1.0`; `0`/negative/NaN rejected with
   an error naming the color); attraction in `[-1,1]`; sources/attractions/transformations
   may only reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`;
-  source `x`/`y`/`vx`/`vy` finite (any velocity value is legal); transformation
+  source `x`/`y`/`vx`/`vy` finite (any velocity value is legal) and `spawn_radius` finite
+  `>= 0` (default `0.0`); `spawn_grace` is a `u32` (default `1` — no extra validation:
+  it can't be negative and `0` = "no grace" is legal); transformation
   `ingredients` non-empty with `quantity >= 1` per entry; `products` may be **empty**
   ("death") but each existing entry has `quantity >= 1`; `release_speed` / `blast_radius`
   finite `>= 0` (defaults `0.0`); `radius` finite `>= 0` (default `min_radius`); there is
@@ -216,6 +223,18 @@ only).
   byte-identical to the pre-feature code; with `initial_speed > 0` the draw order (including
   the rejection loop's variable sample count) is part of the trajectory → changing any of it
   means regenerating the golden.
+- **`emit` may add two `spawn_radius` jitter draws per spawned particle.** Each source has
+  an opt-in `spawn_radius` (default `0.0`, validated finite `>= 0`): when `> 0`, every
+  spawned particle additionally draws `dx, dy = rng.range(-spawn_radius, +spawn_radius)`
+  **after** its `random_velocity` draw and spawns at `wrap_pos(sx + dx, x_size)` /
+  `wrap_pos(sy + dy, y_size)`. `spawn_radius == 0`/omitted draws nothing and spawns
+  exactly at the source (byte-identical to the pre-feature code, and `spawn_radius_zero_is_bit_identical_to_omitted`
+  + `spawn_radius_consumes_no_rng_when_zero` pin both). The jitter is visual polish only —
+  it is **not** what stops the "source die-off" (the spawn-grace age gate in `transform`
+  does; see the transform gotcha) and is deliberately not sized to exceed a reaction
+  `radius`.
+  Adding/removing the jitter draws changes every later trajectory for configs with
+  `spawn_radius > 0` → regenerate the golden.
 - **The transform schema is `ingredients`/`products`** (+ optional `release_speed`,
   `blast_radius`, `radius`), not the old `result`/`particles` — the old keys, and the
   removed `max_firings`, no longer parse (`deny_unknown_fields`). Each entry is
@@ -247,13 +266,19 @@ only).
   sink. Changing the recoil
   draw order changes later trajectories for configs with `release_speed > 0` → regenerate
   the golden (see §Non-negotiables 1).
-- **The transform step is particle-centric with a per-tick snapshot** (plan.md): at entry it
-  records `n₀ = particles.len()`; only particles `[0..n₀)` are centers or selectable
-  ingredients. Every non-source center is visited once in id order, the rules mentioning
+- **The transform step is particle-centric, with an entry snapshot + an age gate**
+  (plan.md): `transform()` records `n₀ = particles.len()` **at its own entry**; only
+  particles `[0..n₀)` are centers or selectable
+  ingredients. Eligibility is then gated by **`age`** (a per-particle counter, see the
+  "spawn grace" gotcha below): a particle may react only when `age >= cfg.spawn_grace`.
+  Every non-source center is visited once in id order, the rules mentioning
   its color are tried in config order, and the **first** match fires (consuming the center)
   — **at most `n₀` firings per tick, structurally, with no per-rule or global cap**.
   Products spawned during the pass (indices `>= n₀`) are **inert this tick** — neither
-  centers nor partners — so chains advance one hop per tick. Removal is deferred: consumed
+  centers nor partners — and this tick's emissions are age-gated out (born `age 0`), so
+  chains advance one hop per tick (`spawn_grace` ticks when it is `> 1`); sources are
+  always `< n₀` because they are created in
+  `Sim::new` and never removed. Removal is deferred: consumed
   centers are marked in a reused `dead[]` and dropped by one O(n) mark-and-compact at the
   end, which shifts `source_indices` by the dead-before count (sources are never dead, so
   it is exact). Each recoil firing is an `Rng`
@@ -265,6 +290,24 @@ only).
   **across ticks** — every A center fires each tick, so the count doubles per tick
   (`1 → 2 → 4 → …`): bounded per tick and deterministic, but a foot-gun (each firing is a
   full greedy match, O(k·n) worst case).
+- **The spawn grace is a per-particle `age` counter** (`Particle.age`, plan.md
+  "Configurable spawn grace"): complete ticks survived, incremented at the end of every
+  tick **after** `transform` (`saturating_add`), so a particle born in tick T has `age 0`
+  during tick T's transform and first passes the `age >= spawn_grace` gate in tick
+  `T + spawn_grace`. Initial-placement particles and sources are born **mature**
+  (`age = spawn_grace`) so they react from tick 1. `spawn_grace` is a top-level `u32`,
+  default `1` — which **must stay bit-identical to the shipped 1-tick snapshot grace**
+  (`workers_1_is_bit_identical_to_prerefactor` is the pin: it omits `spawn_grace` and
+  passes **unchanged, never re-captured**; if it shifts, the age-boundary/increment point
+  is wrong — investigate, don't re-capture). `0` = react in the birth tick (opt-in), `N` =
+  delay `N` ticks; both change only configs that set them, and only in *which* particles
+  react — **no `Rng` change** (`spawn_grace_consumes_no_rng`, `spawn_grace_default_is_bit_identical_to_explicit_one`,
+  `spawned_particle_waits_spawn_grace_ticks`, `transform_products_wait_spawn_grace_too`
+  pin all of it). `age` is never recorded (`PTS1`/`VERSION` untouched). Adding a draw to
+  the increment/eligibility path (or moving the increment before `transform`) changes every
+  trajectory → regenerate the golden. Newborns drift ~`initial_speed·dt` before reacting:
+  with a death rule, emitted A's accumulate for `spawn_grace` ticks and then die on
+  schedule (steady state `rate × spawn_grace`) — a cohort die-off, not a smooth decay.
 - **Sources are mobile, immortal particles.** Each `[[sources]]` entry becomes one
   `is_source` particle (id after the initial placement, `source_indices` tracks its live
   index) placed at `(x, y)` with config velocity `vx`/`vy` — **no Rng draw** (velocity is

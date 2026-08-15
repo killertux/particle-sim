@@ -9,6 +9,7 @@ friction = 0.0
 initial_speed = 1.4402837
 force_scale = 1.9227656
 workers = 8
+spawn_grace = 8
 
 [[particles]]
 color = "#0ed43c"
@@ -52,6 +53,7 @@ y = 1212.0333
 rate = 1.2121708
 vx = 0.3847766
 vy = 3.0748377
+spawn_radius = 0.0
 
 [[particles-attraction]]
 particle_a = "#0ed43c"

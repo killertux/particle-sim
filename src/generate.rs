@@ -363,6 +363,10 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
             // so generated worlds aren't anchored.
             vx: rng.random_range(-5.0..=5.0),
             vy: rng.random_range(-5.0..=5.0),
+            // No spawn jitter: generated worlds use the default exact-position
+            // spawn (0.0, no extra Rng draws — the generator's draw order is
+            // pinned by the per-seed byte-identity tests).
+            spawn_radius: 0.0,
         })
         .collect();
 
@@ -527,6 +531,10 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
         initial_speed,
         force_scale,
         workers: 8,
+        // The default spawn grace: generated configs don't set it, so this
+        // keeps the serialized output explicit (like `workers = 8`) while
+        // resolving to the same 1-tick grace as an omitted key.
+        spawn_grace: 1,
         particles,
         sources: source_entries,
         particles_attraction: attractions,

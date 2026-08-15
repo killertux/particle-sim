@@ -107,14 +107,16 @@ pub struct Sim {
                                       // accs[0] holds the folded result
     collide_pair_bufs: Vec<Vec<(usize, usize)>>, // per-chunk collision-pair buffers
     rng: Rng,                        // seeded PRNG: initial placement + emission velocities
-                                     // + transform recoil axes
+                                     // (+ spawn_radius jitter) + transform recoil axes
     hash: SpatialHash,             // force-sized spatial hash
     collide_hash: SpatialHash,     // touch-sized spatial hash
 }
 ```
 
 The **seeded `Rng` is retained on `Sim`**: `Sim::new` draws positions and velocities for the
-initial placement, `emit` draws a random velocity for every source-spawned particle, and
+initial placement, `emit` draws a random velocity for every source-spawned particle (plus
+two `spawn_radius` jitter draws per spawned particle when the source sets
+`spawn_radius > 0`), and
 `transform` draws a random axis for the recoil of exothermic multi-product rules. It is
 only ever advanced deterministically (seeded, fixed draw order), so reproducibility is
 unaffected. All positions satisfy `0 <= x < x_size` (a documented invariant maintained by
@@ -151,7 +153,10 @@ the resolved `Config`:
 - `attraction` in `[-1, 1]`; pairs are symmetric and **first rule wins** for both exact and
   reversed duplicates.
 - Sources/attractions/transformations may only reference defined colors; `rate >= 0`;
-  transformation `ingredients` non-empty with `quantity >= 1` per entry; `products` may be
+  source `x`/`y`/`vx`/`vy` finite (any velocity value is legal) and `spawn_radius`
+  finite `>= 0` (default `0.0`); `spawn_grace` is a `u32` (default `1`) — no extra
+  validation needed, `0` is legal ("no grace") and `1` is the default; transformation
+  `ingredients` non-empty with `quantity >= 1` per entry; `products` may be
   **empty** (death) but each existing entry has `quantity >= 1`;
   `release_speed`/`blast_radius` finite `>= 0` (defaults `0.0`), `radius` finite `>= 0`
   (default `min_radius`). There is no per-rule firing cap. The old `result`/`particles`
@@ -174,8 +179,14 @@ emit → forces → integrate → wrap → collide → transform
    integrate/wrap/collide) is where it emits from. The source accumulates `rate`;
    `floor(acc)` particles spawn at that position (wrapped) with a random velocity of
    magnitude `<= initial_speed` in a random direction (drawn from the retained seeded
-   `rng`, so it is deterministic; zero when `initial_speed == 0`); the fractional
-   remainder is kept. This makes fractional rates deterministic.
+   `rng`, so it is deterministic; zero when `initial_speed == 0`); with `spawn_radius
+   > 0` each spawn additionally gets a uniform square jitter
+   `(dx, dy) ∈ [-spawn_radius, +spawn_radius)²` (two more draws per spawned particle,
+   after the velocity draw; `0` draws nothing); the fractional
+   remainder is kept. This makes fractional rates deterministic. Newborns start with
+   `age 0`, so with the default `spawn_grace = 1` they are inert in their birth tick (the
+   spawn grace, plan.md "Configurable spawn grace") — the age gate in `transform` (below)
+   reproduces what the old snapshot-before-emit did.
 2. **forces** — rebuild the spatial hash; split the outer index range `[0, n)` into
    `workers` contiguous chunks; chunk `k` scans every unordered pair `(i, j)`, `j > i`,
    with `i` in its range and applies equal-and-opposite acceleration into its **own**
@@ -257,21 +268,30 @@ entropy sink is off so momentum survives); `friction == 1` stops everything ever
   overlap.
 - **Collision** is "stop and separate", not elastic bounce — chosen so clusters settle into
   stable solids instead of bouncing forever.
-- **Transformation** is greedy, deterministic, and **particle-centric with a per-tick
-  snapshot** (plan.md "Particle-centric snapshot transform"): `transform()` records
-  `n₀ = particles.len()` at entry, and only particles `[0..n₀)` are eligible to be reaction
-  **centers** or to be selected as ingredients. Every non-source center is visited exactly
+- **Transformation** is greedy, deterministic, and **particle-centric with an entry
+  snapshot and an age gate** (plan.md "Particle-centric snapshot transform" +
+  "Configurable spawn grace"): `transform()` records `n₀ = particles.len()` **at its own
+  entry** (after emit/forces/integrate/wrap/collide), and only particles `[0..n₀)` can be
+  reaction **centers** or selected as ingredients. Reaction eligibility is further gated by
+  **age**: a particle may react only when `age >= cfg.spawn_grace` (default `1`). Every
+  particle carries `age` = complete ticks survived, incremented at the end of each tick
+  **after** transform — so this tick's emissions and products are born `age 0` and are
+  inert this tick (indices `>= n₀` for products, age-gated for emissions), exactly like the
+  earlier tick-start snapshot grace (bit-identical at the default; `spawn_grace = 0` opts
+  into react-in-the-birth-tick, `N` delays newborns `N` ticks). Every non-source center is visited exactly
   once in id order; for its color, the rules that mention it are tried in config order, and
   the **first** rule whose ingredients the center can seed a full clique for fires and
   consumes it. The clique is built with the old greedy, anchored at the center:
   `selected = [center, partners in rule order]`, where each partner is the first
-  unselected, non-dead, non-source particle of that color within `rule.radius` of every
+  unselected, non-dead, non-source, **mature** (`age >= spawn_grace`) particle of that
+  color within `rule.radius` of every
   particle already selected (`radius` defaults to `min_radius`, the rest distance — *not*
   the touch distance). A particle is consumed by at most one firing, so **at most `n₀`
   firings per tick** is structural — there is no per-rule or global cap. Products spawned
   during the pass (indices `>= n₀`) are **inert this tick** — neither centers nor partners —
   so a rule's output is *not* visible to any rule in the same tick (chains advance one hop
-  per tick). Removal is deferred: consumed centers are marked dead and dropped by one O(n)
+  per tick, or one hop per `spawn_grace` ticks when it is `> 1`). Removal is deferred:
+  consumed centers are marked dead and dropped by one O(n)
   mark-and-compact at the end, which also shifts `source_indices` (sources are never dead,
   so the prefix is exact); the survivors keep ascending index order and the products append
   after them, preserving stable id order.
@@ -341,11 +361,17 @@ The guarantee "same config (incl. `workers`) + seed ⇒ identical state at every
 enforced structurally:
 
 - **Seeded PRNG** (`ChaCha8Rng`), retained on the sim and drawn in a fixed order: initial
-  placement (position + velocity in `Sim::new`), spawned-particle velocity (`emit`), and
+  placement (position + velocity in `Sim::new`), spawned-particle velocity (`emit`) plus
+  two `spawn_radius` jitter draws per emitted particle when the source sets
+  `spawn_radius > 0` (opt-in: `0` draws nothing, so omitted/zero configs keep the exact
+  current sequence), and
   the transform recoil axis (`random_direction` in `transform`, one draw per **firing** of
   a multi-product rule with `release_speed > 0`, in the particle-centric firing order:
   centers in id order × rules in config order).
   Nothing else is random — wall-clock, scheduling, and OS entropy never touch state.
+  **The age counter (`Particle.age`) adds no draws**: it is a per-particle deterministic
+  counter incremented once per tick in a fixed order, so the spawn-grace gate leaves the
+  Rng sequence untouched for every config (`spawn_grace_consumes_no_rng` pins it).
   Configs with `release_speed == 0` on every rule draw no transform `Rng`, so their Rng
   sequence is unchanged (only the particle state differs under the exhaustive pass). **Mass
   is config data, never sampled** — the mass feature adds no draws anywhere, and its
@@ -402,7 +428,15 @@ formula reduces exactly to the pre-mass one — but its **`friction` default fli
 `0.0`)** is: the golden config omits `friction`, so it resolves the new default and every
 trajectory shifts; the golden was re-captured from the post-mass tree (the change is
 friction-default, not mass — an explicit `friction = 0.5` copy reproduces the previous
-golden).
+golden). **The source-spawn grace** (plan.md "Source spawn grace + spacing") was the next
+one-time change: `transform` snapshot before `emit` made emissions inert in their birth
+tick, shifting every sourced config (golden re-captured). **The configurable spawn grace
+(plan.md "Configurable spawn grace") is *not* a physics change at the default**: the
+per-particle `age` gate with `spawn_grace = 1` reproduces the shipped snapshot grace
+exactly and adds no `Rng` draws, so the golden is **unchanged — not re-captured**; it is
+the bit-identity pin for the default (only configs that set `spawn_grace != 1` differ,
+and only in *which* particles react, never in the Rng). `PTS1`/`VERSION` stays `1` —
+`age` is sim-internal, like velocity/id, and is never recorded.
 
 ## 8. Recording format (`PTS1`, version 1)
 
@@ -544,6 +578,8 @@ The browser demo is the **headless core only** — `examples/wasm_demo.rs` wraps
 | Reaction rate | **particle-centric snapshot transform** (plan.md): `n₀ = particles.len()` at entry; every non-source particle is a center, visited once in id order, first matching rule wins (per center, in config order); products inert until next tick; at most `n₀` firings/tick is structural — no per-rule cap | The old per-rule cap decoupled rate from abundance, so there was no stable equilibrium to tune to (rate ∝ concentration is the negative feedback that self-balances populations). Exhaustive per-center firing keeps rate ∝ abundance with **zero knobs**, and the snapshot makes termination structural (no runaway inside a tick; chains advance one hop per tick). One-time deterministic output change for every transform-using config (golden re-captured); breaking TOML change (`max_firings` rejected). |
 | Death | empty `products` = consume the ingredients and spawn nothing (no `Rng`, energy knobs ignored) | Total count could only grow (sources + splits in, capped fusion out) — the fuel pile-up seen while tuning `config.toml`. Death is the mass sink that balances sources; momentum is discarded by design ("death-with-blast" annihilation is a non-goal, revisit if wanted). |
 | Mobile source particles | each `[[sources]]` entry is a **real, immortal particle** (`is_source`) of its color: placed at `(x, y)` with config velocity `vx`/`vy`, it participates in forces/integrate/wrap/collide like any particle and keeps emitting at `rate` from its live position; `transform` never selects it (no rule can consume or delete a source) | A stationary emitter is a point of eternal "magic"; making it a particle lets sources drift, be herded by the chemistry, and leave trails, while "can't be deleted" keeps the mass inflow guaranteed. `vx`/`vy` are the velocity vector (no trig in the resolved config — cross-machine determinism). Sources draw no `Rng` (velocity is config, not sampled), so the draw order is unchanged. One-time deterministic output change for configs **with sources** (golden re-captured; source-free configs are bit-identical). |
+| Source spawn grace + spacing | `transform` now snapshots the reaction set **at tick start, before `emit`** (`tick()` captures `n₀` and passes it to `transform(n₀)`), so anything born during the tick — emitted particles *and* transform products — is inert until next tick; plus an opt-in per-source `spawn_radius` (default `0.0`) that jitters each spawn by a uniform square `(dx, dy) ∈ [-spawn_radius, +spawn_radius)²`, torus-wrapped | A source emitted a coincident stack of particles that reacted — and died — in the same tick they spawned (the "source die-off"). Grace is the real fix: a 1-tick eligibility delay, `Rng`-neutral (a deterministic count), no per-particle field and no config knob. `spawn_radius` only breaks up the coincident pile (visual polish); it is not sized to exceed reaction `radius` and is not a reaction-avoidance mechanism. `spawn_radius == 0` draws no `Rng`, so omitted/zero configs keep the exact current sequence; only sourced configs shift (one-time, golden re-captured; source-free configs bit-identical). |
+| Configurable spawn grace | the 1-tick grace became a per-particle **`age`** (complete ticks survived, incremented at the end of each tick **after** transform) with a top-level `spawn_grace` knob (default `1`, `u32`, `0` legal): `transform` selects only particles with `age >= spawn_grace` as centers **and** partners; initial particles and sources are born mature (`age = spawn_grace`); emissions and products are born `age 0` | The 1-tick grace "wasn't enough": a newborn still drifted ~`initial_speed·dt` before reacting and died almost immediately, and `spawn_radius` never affected single-ingredient death/maturation rules. A longer, configurable delay ("8 ticks") gives a visible, tuneable population cloud. The default `1` is **bit-identical** to the shipped snapshot grace (the golden passes unchanged — it pins the default; `spawn_grace == 0` opts into react-in-the-birth-tick). Age is a deterministic counter — no `Rng` draws, `PTS1`/`VERSION` untouched. Non-goals: still a cohort die-off at the grace boundary (steady state `rate × spawn_grace`); chains slow to 1 hop per `spawn_grace` ticks; gating only source emissions (not products) is a flagged follow-up if chains feel too sluggish. |
 | Dropped: thermal bath / emitter jets | mechanisms 4 (`temperature`) and 5 (directional emitter jets) from the exothermic discussion are **not** implemented | Recoil/blast proved sufficient to restore motion; revisit separately if they don't (plan.md §10). |
 | Recording | N frames for N ticks; color+pos only; versioned | Matches "one frame per tick"; minimal but sufficient for replay. |
 | Determinism | stable order, fixed pair order, fixed-reduction-order threading | The product's core promise; beats raw throughput. |
