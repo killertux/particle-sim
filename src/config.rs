@@ -144,9 +144,29 @@ struct RawAttraction {
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct RawTransformation {
-    result: Color,
     #[serde(default)]
-    particles: Vec<RawIngredient>,
+    ingredients: Vec<RawIngredient>,
+    #[serde(default)]
+    products: Vec<RawIngredient>,
+    /// Energy released per firing (recoil for multi-product rules, blast for
+    /// single-product rules); default `0.0`.
+    #[serde(default)]
+    release_speed: f32,
+    /// Blast reach for single-product rules (ignored for multi-product);
+    /// default `0.0` (no blast).
+    #[serde(default)]
+    blast_radius: f32,
+    /// Reaction distance: every selected ingredient must be within this of
+    /// every other for the rule to fire. `None` (default) → the resolved
+    /// `min_radius` (the Particle Life rest distance), so adjacent particles
+    /// react by default instead of requiring hard-core overlap.
+    #[serde(default)]
+    radius: Option<f32>,
+    /// Max times this rule fires per tick (re-running the greedy match each
+    /// time, with within-rule feed-forward). Default `1` == today's
+    /// single-firing behavior. `0` is rejected.
+    #[serde(default = "default_max_firings")]
+    max_firings: u32,
 }
 
 #[derive(Deserialize, Clone)]
@@ -182,6 +202,9 @@ fn default_force_scale() -> f32 {
 }
 fn default_workers() -> u32 {
     8
+}
+fn default_max_firings() -> u32 {
+    1
 }
 
 // ---------------------------------------------------------------------------
@@ -234,14 +257,34 @@ pub struct Source {
     pub rate: f32,
 }
 
-/// A particle → particle conversion rule.
+/// A particle → particle conversion rule: consumes `ingredients` (greedy,
+/// mutually-within-`radius`) and spawns `products` at the toroidal centroid
+/// with the reactants' momentum split evenly (`v_share = P / n_products`).
+///
+/// `release_speed > 0` adds energy: multi-product rules get a random-axis
+/// recoil (`± release_speed·û` on the first two products), single-product
+/// rules get a geometric blast kick against the lowest-index neighbor within
+/// `blast_radius` (plan.md §1.2/§1.3). `blast_radius` is ignored for
+/// multi-product rules. `radius` is the reaction distance (defaults to the
+/// config `min_radius`; a finite `>= 0` value when specified explicitly).
+///
+/// `max_firings` caps how many times the rule fires per tick (default `1`).
+/// `products` may be **empty** ("death"): the rule consumes its ingredients
+/// and spawns nothing — the mass sink that balances sources.
 #[derive(Debug, Clone)]
 pub struct Transformation {
-    pub result_index: usize,
     pub ingredients: Vec<Ingredient>,
+    pub products: Vec<Ingredient>,
+    pub release_speed: f32,
+    pub blast_radius: f32,
+    pub radius: f32,
+    /// Max firings per tick (`>= 1`, default `1` = single-firing behavior).
+    pub max_firings: u32,
 }
 
-/// One ingredient consumed by a transformation.
+/// One consumed ingredient or produced particle of a transformation:
+/// `color_index` into the palette and `quantity` (both lists; the shape is
+/// identical, so one type serves both roles).
 #[derive(Debug, Clone)]
 pub struct Ingredient {
     pub color_index: usize,
@@ -429,15 +472,13 @@ impl Config {
         // 7, 10. Transformations.
         let mut transformations = Vec::with_capacity(raw.particles_transformations.len());
         for (i, t) in raw.particles_transformations.iter().enumerate() {
-            let result_index = index_of_color(t.result)?;
-            if t.particles.is_empty() {
+            if t.ingredients.is_empty() {
                 return Err(invalid(format!(
-                    "transformations[{i}] (result {}): must have at least one ingredient",
-                    t.result.to_hex()
+                    "transformations[{i}]: must have at least one ingredient"
                 )));
             }
-            let mut ingredients = Vec::with_capacity(t.particles.len());
-            for (j, ing) in t.particles.iter().enumerate() {
+            let mut ingredients = Vec::with_capacity(t.ingredients.len());
+            for (j, ing) in t.ingredients.iter().enumerate() {
                 let color_index = index_of_color(ing.particle)?;
                 if ing.quantity < 1 {
                     return Err(invalid(format!(
@@ -451,9 +492,52 @@ impl Config {
                     quantity: ing.quantity,
                 });
             }
+            // Products may be **empty** ("death": consume the ingredients and
+            // spawn nothing — the mass sink); the per-entry quantity check
+            // below still applies to whatever products *do* exist.
+            let mut products = Vec::with_capacity(t.products.len());
+            for (j, prod) in t.products.iter().enumerate() {
+                let color_index = index_of_color(prod.particle)?;
+                if prod.quantity < 1 {
+                    return Err(invalid(format!(
+                        "transformations[{i}] product {j} ({}): quantity must be >= 1, got {}",
+                        prod.particle.to_hex(),
+                        prod.quantity
+                    )));
+                }
+                products.push(Ingredient {
+                    color_index,
+                    quantity: prod.quantity,
+                });
+            }
+            let release_speed = non_negative_finite(
+                &format!("transformations[{i}].release_speed"),
+                t.release_speed,
+            )?;
+            let blast_radius = non_negative_finite(
+                &format!("transformations[{i}].blast_radius"),
+                t.blast_radius,
+            )?;
+            let radius = match t.radius {
+                Some(r) => non_negative_finite(&format!("transformations[{i}].radius"), r)?,
+                // Reaction distance defaults to the rest distance: ingredients
+                // adjacent in the life-like lattice (≈ min_radius apart) react,
+                // rather than requiring hard-core overlap.
+                None => min_radius,
+            };
+            if t.max_firings < 1 {
+                return Err(invalid(format!(
+                    "transformations[{i}]: `max_firings` must be >= 1 (a rule fires at least once when its ingredients match), got {}",
+                    t.max_firings
+                )));
+            }
             transformations.push(Transformation {
-                result_index,
                 ingredients,
+                products,
+                release_speed,
+                blast_radius,
+                radius,
+                max_firings: t.max_firings,
             });
         }
 
@@ -552,7 +636,36 @@ impl fmt::Display for Config {
                         ing.quantity
                     )?;
                 }
-                writeln!(f, " -> {}", self.palette[t.result_index].to_hex())?;
+                write!(f, " -> ")?;
+                if t.products.is_empty() {
+                    // Death rule: nothing is spawned (no dangling arrow).
+                    write!(f, "∅")?;
+                } else {
+                    for (i, prod) in t.products.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, " + ")?;
+                        }
+                        write!(
+                            f,
+                            "{} x{}",
+                            self.palette[prod.color_index].to_hex(),
+                            prod.quantity
+                        )?;
+                    }
+                }
+                if t.release_speed > 0.0 {
+                    write!(f, " [release_speed {}]", t.release_speed)?;
+                }
+                if t.blast_radius > 0.0 {
+                    write!(f, " [blast_radius {}]", t.blast_radius)?;
+                }
+                if t.radius != self.min_radius {
+                    write!(f, " [radius {}]", t.radius)?;
+                }
+                if t.max_firings > 1 {
+                    write!(f, " [max_firings {}]", t.max_firings)?;
+                }
+                writeln!(f)?;
             }
         }
         Ok(())
@@ -653,7 +766,11 @@ mod tests {
 
         assert_eq!(cfg.transformations.len(), 1);
         let t = &cfg.transformations[0];
-        assert_eq!(t.result_index, gi);
+        assert_eq!(t.products.len(), 1);
+        assert_eq!(t.products[0].color_index, gi);
+        assert_eq!(t.products[0].quantity, 1);
+        assert_eq!(t.release_speed, 0.0); // omitted -> default
+        assert_eq!(t.blast_radius, 0.0); // omitted -> default
         assert_eq!(t.ingredients.len(), 2);
         assert_eq!(t.ingredients[0].color_index, bi);
         assert_eq!(t.ingredients[0].quantity, 1);
@@ -786,7 +903,7 @@ attraction = 0.5
             "error should name the color: {err}"
         );
 
-        // Transformation result referencing an undefined color.
+        // Transformation product referencing an undefined color.
         let transform = r##"
 x_size = 10
 y_size = 10
@@ -795,11 +912,8 @@ y_size = 10
 color = "#ff0000"
 
 [[particles-transformations]]
-result = "#00ff00"
-
-[[particles-transformations.particles]]
-particle = "#ff0000"
-quantity = 1
+products = [{ particle = "#00ff00", quantity = 1 }]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
 "##;
         let err = Config::from_toml(transform).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
@@ -817,11 +931,8 @@ y_size = 10
 color = "#ff0000"
 
 [[particles-transformations]]
-result = "#ff0000"
-
-[[particles-transformations.particles]]
-particle = "#00ff00"
-quantity = 1
+products = [{ particle = "#ff0000", quantity = 1 }]
+ingredients = [{ particle = "#00ff00", quantity = 1 }]
 "##;
         let err = Config::from_toml(ingredient).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
@@ -896,6 +1007,7 @@ attraction = -0.5
 
     #[test]
     fn transformation_with_zero_quantity_is_rejected() {
+        // Zero-quantity ingredient and zero-quantity product are both rejected.
         let toml = r##"
 x_size = 10
 y_size = 10
@@ -904,14 +1016,26 @@ y_size = 10
 color = "#ff0000"
 
 [[particles-transformations]]
-result = "#ff0000"
-
-[[particles-transformations.particles]]
-particle = "#ff0000"
-quantity = 0
+products = [{ particle = "#ff0000", quantity = 1 }]
+ingredients = [{ particle = "#ff0000", quantity = 0 }]
 "##;
         let err = Config::from_toml(toml).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)));
+
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+products = [{ particle = "#ff0000", quantity = 0 }]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("product"));
     }
 
     #[test]
@@ -1256,14 +1380,373 @@ y_size = 10
 color = "#ff0000"
 
 [[particles-transformations]]
+products = [{ particle = "#ff0000", quantity = 1 }]
+ingredients = [{ particle = "#ff0000", quantity = 4294967295 }]
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].ingredients[0].quantity, u32::MAX);
+    }
+
+    #[test]
+    fn transformation_new_format_parses() {
+        // Multi-product rule with release_speed and blast_radius.
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles]]
+color = "#00ff00"
+
+[[particles]]
+color = "#0000ff"
+
+[[particles-transformations]]
+ingredients = [
+  { particle = "#ff0000", quantity = 2 },
+  { particle = "#00ff00", quantity = 1 },
+]
+products = [
+  { particle = "#0000ff", quantity = 2 },
+]
+release_speed = 4.0
+blast_radius = 60.0
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let t = &cfg.transformations[0];
+        let ri = cfg.color_index(Color::parse("#ff0000").unwrap()).unwrap();
+        let gi = cfg.color_index(Color::parse("#00ff00").unwrap()).unwrap();
+        let bi = cfg.color_index(Color::parse("#0000ff").unwrap()).unwrap();
+        assert_eq!(t.ingredients.len(), 2);
+        assert_eq!(
+            (t.ingredients[0].color_index, t.ingredients[0].quantity),
+            (ri, 2)
+        );
+        assert_eq!(
+            (t.ingredients[1].color_index, t.ingredients[1].quantity),
+            (gi, 1)
+        );
+        assert_eq!(t.products.len(), 1);
+        assert_eq!((t.products[0].color_index, t.products[0].quantity), (bi, 2));
+        assert_eq!(t.release_speed, 4.0);
+        assert_eq!(t.blast_radius, 60.0);
+    }
+
+    #[test]
+    fn transformation_defaults_are_zero() {
+        // release_speed / blast_radius omitted -> 0.0 (no recoil, no blast).
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].release_speed, 0.0);
+        assert_eq!(cfg.transformations[0].blast_radius, 0.0);
+    }
+
+    #[test]
+    fn transformation_radius_defaults_to_min_radius() {
+        // `radius` omitted → the resolved `min_radius` (reaction distance =
+        // rest distance), not the old hard-core touch distance.
+        let toml = r##"
+x_size = 10
+y_size = 10
+min_radius = 5.0
+max_radius = 30.0
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].radius, 5.0);
+    }
+
+    #[test]
+    fn transformation_explicit_radius_parses() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+radius = 8.0
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].radius, 8.0);
+    }
+
+    #[test]
+    fn max_firings_defaults_to_one() {
+        // `max_firings` omitted -> 1 (today's single-firing behavior).
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].max_firings, 1);
+    }
+
+    #[test]
+    fn max_firings_explicit_value_parses_and_zero_is_rejected() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+max_firings = 3
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].max_firings, 3);
+
+        // `0` is rejected (a rule must be able to fire at least once).
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+max_firings = 0
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(
+            err.to_string().contains("max_firings"),
+            "error should name the key: {err}"
+        );
+    }
+
+    #[test]
+    fn display_shows_max_firings_and_death() {
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+max_firings = 10
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = []
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let s = cfg.to_string();
+        assert!(
+            s.contains("#ff0000 x1 -> #ff0000 x1 [max_firings 10]"),
+            "{s}"
+        );
+        assert!(s.contains("#ff0000 x1 -> ∅"), "{s}");
+        // A default-max_firings rule shows no suffix.
+        let s1 = Config::from_toml(
+            "x_size = 10\ny_size = 10\n\n[[particles]]\ncolor = \"#ff0000\"\n\n\
+             [[particles-transformations]]\ningredients = [{ particle = \"#ff0000\", quantity = 1 }]\nproducts = [{ particle = \"#ff0000\", quantity = 1 }]\n",
+        )
+        .unwrap()
+        .to_string();
+        assert!(!s1.contains("max_firings"), "{s1}");
+    }
+
+    #[test]
+    fn empty_ingredients_rejected_empty_products_means_death() {
+        // Empty ingredients are still rejected (a rule with no reactants is a
+        // no-op).
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = []
+products = [{ particle = "#ff0000", quantity = 1 }]
+"##;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("ingredient"));
+
+        // Empty products now parse: the rule is a "death" rule — it consumes
+        // its ingredients and spawns nothing (the mass sink).
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = []
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let t = &cfg.transformations[0];
+        assert!(t.products.is_empty());
+        assert_eq!(t.ingredients.len(), 1);
+    }
+
+    #[test]
+    fn transformation_negative_energy_values_are_rejected() {
+        for (key, val) in [
+            ("release_speed", -0.5),
+            ("blast_radius", -1.0),
+            ("radius", -1.0),
+        ] {
+            let toml = format!(
+                r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{{ particle = "#ff0000", quantity = 1 }}]
+products = [{{ particle = "#ff0000", quantity = 1 }}]
+{key} = {val}
+"##
+            );
+            let err = Config::from_toml(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for {key} = {val}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(key),
+                "error should name the key: {err}"
+            );
+        }
+        // Boundary 0.0 is accepted for both.
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
+ingredients = [{ particle = "#ff0000", quantity = 1 }]
+products = [{ particle = "#ff0000", quantity = 1 }]
+release_speed = 0.0
+blast_radius = 0.0
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        assert_eq!(cfg.transformations[0].release_speed, 0.0);
+        assert_eq!(cfg.transformations[0].blast_radius, 0.0);
+    }
+
+    #[test]
+    fn old_transform_keys_are_rejected() {
+        // The schema is breaking: `result`/`particles` no longer parse
+        // (`deny_unknown_fields`), so every transform-using config must be
+        // migrated to `ingredients`/`products`.
+        let toml = r##"
+x_size = 10
+y_size = 10
+
+[[particles]]
+color = "#ff0000"
+
+[[particles-transformations]]
 result = "#ff0000"
 
 [[particles-transformations.particles]]
 particle = "#ff0000"
-quantity = 4294967295
+quantity = 1
 "##;
-        let cfg = Config::from_toml(toml).unwrap();
-        assert_eq!(cfg.transformations[0].ingredients[0].quantity, u32::MAX);
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Parse(_)),
+            "expected a parse error for the old keys, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn transformation_non_finite_energy_rejected_via_direct_construction() {
+        // `toml` rejects non-finite literals at parse time, so the finiteness
+        // checks are only exercisable by building RawConfig directly.
+        let color = Color::parse("#ff0000").unwrap();
+        let base = RawConfig {
+            x_size: Some(10),
+            y_size: Some(10),
+            dt: 0.1,
+            particle_radius: 2.0,
+            min_radius: 20.0,
+            max_radius: 80.0,
+            repel: 1.0,
+            friction: 0.5,
+            initial_speed: 10.0,
+            force_scale: 1.0,
+            workers: 8,
+            particles: vec![RawParticle { color, count: 1 }],
+            sources: vec![],
+            particles_attraction: vec![],
+            particles_transformations: vec![RawTransformation {
+                ingredients: vec![RawIngredient {
+                    particle: color,
+                    quantity: 1,
+                }],
+                products: vec![RawIngredient {
+                    particle: color,
+                    quantity: 1,
+                }],
+                release_speed: f32::NAN,
+                blast_radius: 0.0,
+                radius: None,
+                max_firings: 1,
+            }],
+        };
+        let err = Config::resolve(base.clone()).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("release_speed"));
+
+        let err = Config::resolve(RawConfig {
+            particles_transformations: vec![RawTransformation {
+                release_speed: 0.0,
+                blast_radius: f32::INFINITY,
+                ..base.particles_transformations[0].clone()
+            }],
+            ..base
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(err.to_string().contains("blast_radius"));
     }
 
     #[test]

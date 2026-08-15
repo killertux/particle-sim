@@ -43,12 +43,10 @@ particle_b = "#00ff00"
 attraction = 0.9
 
 [[particles-transformations]]
-result = "#0000ff"
-
-[[particles-transformations.particles]]
-particle = "#ff0000"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#00ff00"
-quantity = 1
+ingredients = [
+  { particle = "#ff0000", quantity = 1 },
+  { particle = "#00ff00", quantity = 1 },
+]
+products = [
+  { particle = "#0000ff", quantity = 1 },
+]

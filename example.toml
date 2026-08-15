@@ -42,12 +42,10 @@ particle_b = "#458ee7"
 attraction = -0.5
 
 [[particles-transformations]]
-result = "#b0fb65"
-
-[[particles-transformations.particles]]
-particle = "#1908ab"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#458ee7"
-quantity = 2
+ingredients = [
+  { particle = "#1908ab", quantity = 1 },
+  { particle = "#458ee7", quantity = 2 },
+]
+products = [
+  { particle = "#b0fb65", quantity = 1 },
+]

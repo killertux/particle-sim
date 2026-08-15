@@ -236,14 +236,28 @@ fn draw_scene<I: Iterator<Item = (usize, f32, f32)>>(view: &View, particles: I, 
 }
 
 /// Poll input once per frame: quit (Q/Esc), pause (Space), speed (`+`/`-`),
-/// pan (WASD/arrows, held), zoom (scroll wheel). Returns `true` if the user
-/// wants to quit.
-fn handle_input(cam: &mut Camera, speed: &mut f32, paused: &mut bool) -> bool {
+/// counts overlay (`i`), fullscreen (`f`), pan (WASD/arrows, held), zoom
+/// (scroll wheel, or SHIFT+W/↑ zoom in / SHIFT+S/↓ zoom out). Returns `true`
+/// if the user wants to quit.
+fn handle_input(
+    cam: &mut Camera,
+    speed: &mut f32,
+    paused: &mut bool,
+    show_counts: &mut bool,
+    fullscreen: &mut bool,
+) -> bool {
     if is_key_pressed(KeyCode::Q) || is_key_pressed(KeyCode::Escape) {
         return true;
     }
     if is_key_pressed(KeyCode::Space) {
         *paused = !*paused;
+    }
+    if is_key_pressed(KeyCode::I) {
+        *show_counts = !*show_counts;
+    }
+    if is_key_pressed(KeyCode::F) {
+        *fullscreen = !*fullscreen;
+        set_fullscreen(*fullscreen);
     }
     let step = if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
         SPEED_STEP
@@ -254,27 +268,71 @@ fn handle_input(cam: &mut Camera, speed: &mut f32, paused: &mut bool) -> bool {
     };
     *speed = (*speed * step).clamp(SPEED_MIN, SPEED_MAX);
 
-    let pan = PAN_SPEED_PX * get_frame_time();
-    let (mut dx, mut dy) = (0.0f32, 0.0f32);
-    if is_key_down(KeyCode::Left) || is_key_down(KeyCode::A) {
-        dx -= pan;
+    let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+    if shift {
+        // SHIFT+W/↑ and SHIFT+S/↓ zoom instead of panning. The per-frame
+        // factor is normalized to 60 Hz so the zoom speed is the same at any
+        // frame rate (≈ 1.1× per frame at 60 fps, matching the wheel step).
+        let zstep = 1.1f32.powf(60.0 * get_frame_time());
+        if is_key_down(KeyCode::Up) || is_key_down(KeyCode::W) {
+            cam.zoom_by(zstep);
+        }
+        if is_key_down(KeyCode::Down) || is_key_down(KeyCode::S) {
+            cam.zoom_by(1.0 / zstep);
+        }
+    } else {
+        let pan = PAN_SPEED_PX * get_frame_time();
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        if is_key_down(KeyCode::Left) || is_key_down(KeyCode::A) {
+            dx -= pan;
+        }
+        if is_key_down(KeyCode::Right) || is_key_down(KeyCode::D) {
+            dx += pan;
+        }
+        if is_key_down(KeyCode::Up) || is_key_down(KeyCode::W) {
+            dy -= pan;
+        }
+        if is_key_down(KeyCode::Down) || is_key_down(KeyCode::S) {
+            dy += pan;
+        }
+        cam.pan_pixels(dx, dy);
     }
-    if is_key_down(KeyCode::Right) || is_key_down(KeyCode::D) {
-        dx += pan;
-    }
-    if is_key_down(KeyCode::Up) || is_key_down(KeyCode::W) {
-        dy -= pan;
-    }
-    if is_key_down(KeyCode::Down) || is_key_down(KeyCode::S) {
-        dy += pan;
-    }
-    cam.pan_pixels(dx, dy);
 
     let (_mx, my) = mouse_wheel();
     if my != 0.0 {
         cam.zoom_by(1.1f32.powf(my));
     }
     false
+}
+
+/// Draw the per-color particle-count overlay (toggled with `i`): a translucent
+/// panel under the header listing every palette color and how many particles
+/// of it currently exist. `counts` is parallel to `palette`.
+fn draw_counts_overlay(palette: &[SimColor], counts: &[u32]) {
+    let size = 18.0f32;
+    let title = "particles by color (i to close)";
+    let lines: Vec<String> = palette
+        .iter()
+        .zip(counts)
+        .map(|(c, &n)| format!("{}: {}", c.to_hex(), n))
+        .collect();
+    let width_of = |s: &str| measure_text(s, None, size as u16, 1.0).width;
+    let body_w = lines.iter().map(|l| width_of(l)).fold(0.0f32, f32::max);
+    let line_h = 22.0f32;
+    let (x, y) = (10.0f32, 44.0f32);
+    let w = width_of(title).max(body_w) + 16.0;
+    let h = 8.0 + line_h + lines.len() as f32 * line_h + 8.0;
+    draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
+    draw_text(title, x + 8.0, y + 8.0 + line_h, size, WHITE);
+    for (i, line) in lines.iter().enumerate() {
+        draw_text(
+            line,
+            x + 8.0,
+            y + 8.0 + line_h + (i as f32 + 1.0) * line_h,
+            size,
+            Color::from_hex(palette[i].to_u32()),
+        );
+    }
 }
 
 /// Open a window and run the simulation in real time until the user quits.
@@ -296,9 +354,17 @@ pub fn run_interactive(cfg: Config, seed: u64, initial_speed: f32) {
         // before first use so the accumulator can never be poisoned.
         let mut speed = sanitize_speed(initial_speed);
         let mut paused = false;
+        let mut show_counts = false;
+        let mut fullscreen = false;
         let mut acc = 0.0f64;
         loop {
-            if handle_input(&mut cam, &mut speed, &mut paused) {
+            if handle_input(
+                &mut cam,
+                &mut speed,
+                &mut paused,
+                &mut show_counts,
+                &mut fullscreen,
+            ) {
                 break;
             }
             if !paused {
@@ -328,8 +394,10 @@ pub fn run_interactive(cfg: Config, seed: u64, initial_speed: f32) {
             );
             draw_text(
                 format!(
-                    "tick {}  speed {:.3}  {}",
+                    "tick {}  particles {}  fps {}  speed {:.3}  {}",
                     sim.tick_count(),
+                    sim.particles().len(),
+                    get_fps(),
                     speed,
                     if paused { "PAUSED" } else { "running" }
                 ),
@@ -338,6 +406,13 @@ pub fn run_interactive(cfg: Config, seed: u64, initial_speed: f32) {
                 24.0,
                 WHITE,
             );
+            if show_counts {
+                let mut counts = vec![0u32; view.palette.len()];
+                for p in sim.particles() {
+                    counts[p.color_index as usize] += 1;
+                }
+                draw_counts_overlay(&view.palette, &counts);
+            }
             next_frame().await;
         }
     });
@@ -363,10 +438,18 @@ pub fn run_playback(rec: Recording) {
         );
         let mut speed = 1.0;
         let mut paused = false;
+        let mut show_counts = false;
+        let mut fullscreen = false;
         let mut acc = 0.0f64;
         let mut frame_idx = 0usize;
         loop {
-            if handle_input(&mut cam, &mut speed, &mut paused) {
+            if handle_input(
+                &mut cam,
+                &mut speed,
+                &mut paused,
+                &mut show_counts,
+                &mut fullscreen,
+            ) {
                 break;
             }
             if !paused && frame_count > 0 {
@@ -387,9 +470,11 @@ pub fn run_playback(rec: Recording) {
                 None => clear_background(BG), // recording with no frames
             }
             let shown = if frame_count == 0 { 0 } else { frame_idx + 1 };
+            let frame_len = rec.frames.get(frame_idx).map_or(0, |f| f.len());
             draw_text(
                 format!(
-                    "frame {shown}/{frame_count}  speed {speed:.3}  {}",
+                    "frame {shown}/{frame_count}  particles {frame_len}  fps {}  speed {speed:.3}  {}",
+                    get_fps(),
                     if paused { "PAUSED" } else { "playing" }
                 ),
                 10.0,
@@ -397,6 +482,15 @@ pub fn run_playback(rec: Recording) {
                 24.0,
                 WHITE,
             );
+            if show_counts {
+                let mut counts = vec![0u32; view.palette.len()];
+                if let Some(frame) = rec.frames.get(frame_idx) {
+                    for p in frame {
+                        counts[p.color_index as usize] += 1;
+                    }
+                }
+                draw_counts_overlay(&view.palette, &counts);
+            }
             next_frame().await;
         }
     });

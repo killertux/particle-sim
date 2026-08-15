@@ -60,7 +60,11 @@ with `--seed <n>` to reproduce that run.
 | `+` / `=` | Double speed |
 | `-` | Halve speed |
 | `WASD` / arrow keys | Pan the camera |
-| Scroll wheel | Zoom |
+| `Scroll wheel` | Zoom |
+| `Shift` + `W` / `↑` | Zoom in |
+| `Shift` + `S` / `↓` | Zoom out |
+| `I` | Toggle the per-color particle-count overlay |
+| `F` | Toggle fullscreen |
 | `Q` / `Esc` | Quit |
 
 ---
@@ -128,14 +132,52 @@ TOML scoping would otherwise attach them to that table.
 
 ### `[[particles-transformations]]` — the chemistry
 
-| Key | Type | Meaning |
-|---|---|---|
-| `result` | string | Color produced when the reaction happens. |
-| `particles` | array | The ingredients to consume (non-empty). |
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `ingredients` | array | *(required)* | The particles to consume (non-empty). |
+| `products` | array | *(required)* | The particles produced; may be **empty** for a "death" rule (see below). |
+| `release_speed` | float | `0.0` | Energy released per firing: recoil for multi-product rules, blast for 1-product rules (below). |
+| `blast_radius` | float | `0.0` | Blast reach for 1-product rules; ignored for multi-product rules. |
+| `radius` | float | `min_radius` | Reaction distance: ingredients must each be within this of each other to react. |
+| `max_firings` | int | `1` | Max times the rule fires per tick (see below). |
 
-Each ingredient has `particle` (a color) and `quantity` (how many). A reaction fires when
-that many of each ingredient are all **mutually touching** (within `2 × particle_radius` of
-each other); they disappear and **one** `result` particle appears at their midpoint.
+Each entry has `particle` (a color) and `quantity` (how many). A reaction fires when that
+many of each ingredient are all **mutually within `radius`** of each other; they disappear
+and the `products` appear at their midpoint. `radius` defaults to `min_radius` (the rest
+distance), so adjacent particles in a life-like cluster react by default — it is **not** the
+hard-core collision distance (`2 × particle_radius`), which the universal repulsion keeps
+particles far above.
+
+Reactions are **momentum-conserving**: the products inherit the consumed particles' total
+momentum split evenly (`v_share = P / n_products`), so a fusion carries its reactants'
+momentum and a decay splits it. With `release_speed > 0` they also release energy:
+
+- **Multi-product rules** (`n_products ≥ 2`) — the first two products fly apart back-to-back
+  along a random axis at `± release_speed`: a decay that literally turns mass into movement.
+- **Single-product rules** (`n_products == 1`) — the product and the lowest-index particle
+  within `blast_radius` are pushed apart along the line between them: a local blast.
+
+Both kicks are equal-and-opposite, so momentum is still conserved; `friction` is the
+entropy sink that keeps the injected energy from boiling the system.
+
+**`max_firings`** — by default a rule fires at most once per tick, which decouples the
+reaction *rate* from reactant *abundance*. Setting `max_firings = N` lets it fire up to N
+times per tick, re-matching each time (a firing's products are available to the next firing
+of the same rule and to later rules), so a rule's rate tracks how much of its ingredients
+is present — the negative feedback that lets populations self-balance. A value of `1` (the
+default) is exactly today's single-firing behavior.
+
+**Death** — an **empty `products` list** is a death rule: it consumes its ingredients and
+spawns nothing. That is the *mass sink* that balances `[[sources]]` (and the count growth
+from 1 → 2 splits): `products = []` removes particles at a rate set by `max_firings`
+(`max_firings = 1` removes exactly one per tick). The consumed particles' momentum is
+discarded, and `release_speed` / `blast_radius` are ignored on a death rule.
+
+> **Foot-gun:** a rule whose `products` include one of its ingredient colors (e.g.
+> `1 A → 2 A`) feeds itself: each firing spawns more of its own ingredients, so a large
+> `max_firings` inflates the particle count by up to `max_firings` per tick. It is bounded
+> and deterministic, but keep `max_firings` modest (each firing is a full match, O(k·n)
+> worst case).
 
 ### Full example
 
@@ -184,15 +226,13 @@ particle_b = "#458ee7"
 attraction = -0.5
 
 [[particles-transformations]]
-result = "#b0fb65"
-
-[[particles-transformations.particles]]
-particle = "#1908ab"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#458ee7"
-quantity = 2
+ingredients = [
+  { particle = "#1908ab", quantity = 1 },
+  { particle = "#458ee7", quantity = 2 },
+]
+products = [
+  { particle = "#b0fb65", quantity = 1 },
+]
 ```
 
 ---
@@ -213,7 +253,12 @@ Each tick runs in a fixed order:
 3. **Integrate** — particles move.
 4. **Wrap** — toroidal wrapping.
 5. **Collide** — touching particles stop and separate so they no longer overlap.
-6. **Transform** — reactions fire.
+6. **Transform** — reactions fire: each rule re-matches up to `max_firings` times per tick
+   (a firing's products feed the next firing and later rules); the ingredients are consumed
+   and the products spawn at their midpoint, inheriting the reactants' momentum
+   (`v_share = P / n_products`); with `release_speed > 0`, multi-product rules recoil and
+   single-product rules blast their neighbors; a rule with empty `products` consumes its
+   ingredients and spawns nothing (death). See the transformations schema above.
 
 "Real time" is `1/dt` ticks per second (`dt = 0.1` → 10 ticks/sec); the speed controls
 multiply that cadence without changing the physics. If the machine can't keep up, the

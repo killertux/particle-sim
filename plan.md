@@ -1,379 +1,281 @@
-# plan.md — Particle Life physics (A)
+# plan.md — Random config generator CLI (`gen`)
 
-Status: **DONE** (Part A implemented and verified; Part B dropped — see §2).
+Status: **PLANNED** (implementation pending; another agent implements).
 
-This replaces the completed P1/P2 plan (graceful interactive degradation + fused force
-magnitude), which is **DONE** and documented. It also supersedes that plan's model: our force
-rule is now the linear `a·fs·(1 − d/cutoff)` with no damping, and this plan replaces it with the
-Particle Life model (tent + universal short-range repulsion + friction) in **Part A**. The
-originally-planned Part B (an optional wgpu GPU backend) was **dropped** during implementation
-(§2).
+## 0. Why
 
-Part A comes from a study of `github.com/DicSo92/SandboxScience` (cloned to `/tmp/SandboxScience`,
-read but not copied): its CPU loop is `components/particle-life/ParticleLifeCpu.vue` (`getForce`
-+ `updateParticles2D`).
+Hand-writing a `config.toml` with a working chemistry is fiddly, and — as the tuning
+effort showed — it's easy to write a metabolism that dead-ends (a color that can never be
+produced, or that can never be removed). This feature adds a `gen` CLI command that
+interactively asks a couple of questions and generates a random-but-valid config, with two
+**hard guarantees** baked into the generation algorithm:
 
-- **A** answers "why does it look more alive": it is the *force model*, not the engine. A is a
-  deterministic, ~100-line change to `config.rs` + `sim.rs` + the TOML schema.
+- **G1 — reachability:** every non-source color can be produced by some chain of
+  transformations starting from the source colors. (No color is "unreachable garbage".)
+- **G2 — extinction:** every color (including sources) can be removed by some chain of
+  transformations ending in an empty-product ("death") rule. (No color piles up forever
+  with no way out.)
 
-> **Licensing.** SandboxScience is AGPL-3.0. We port the *model* and the *algorithm* (both are
-> public, well-known: Particle Life is Tom Mohr's formulation), and write all Rust **from
-> scratch**. No SandboxScience file is copied or transcribed.
-
----
-
-## 0. Context
-
-Measured today (CPU, release, seed 1, workers 8 — the P1/P2 plan's final numbers, quoted for
-context):
-
-| workload | ms/tick |
-|---|---|
-| `perf.toml` (100k, force-heavy) | ~24.5 |
-| `collide.toml` (60k, collision) | ~86.8 |
-| `emit_transform.toml` (24.5k, emit/transform) | ~461.8 |
-
-`forces` is ~86% of `perf.toml`. This plan changes *what a force is* (the emergent "life" comes
-from the shape of the force curve, a stable rest distance, universal repulsion, and per-tick
-friction — §1.4). It does **not** make the tick faster (see §6).
+Balance/steady-state is explicitly **not** part of this feature's contract (that was the
+hard part we tuned by hand) — the generator guarantees the two *graph* properties above,
+which are what "the chemistry is well-formed" means.
 
 ---
 
-## 1. Part A — Particle Life force model (deterministic, CPU)
-
-### 1.1 What changes in the model
-
-| | today | after A |
-|---|---|---|
-| force curve | linear `a·fs·(1 − d/cutoff)`, strongest at `d=0` | tent: `0` at `min_radius` and `max_radius`, peak `a·fs` at `mid` |
-| range | `cutoff = interaction_radius_max · |a|` (range shrinks with `a`) | `max_radius`, **independent** of `a` |
-| short range | only pairs with `a < 0` repel | **universal** repulsion `repel·(d/min_radius − 1)` below `min_radius` |
-| rest distance | none (attractive pairs collapse to contact) | `min_radius` (attraction above, repulsion below) |
-| damping | none (energy conserved) | `v *= 1 − friction` every tick |
-
-The behavioral payoff: every pair gets a **stable equilibrium separation** (`min_radius`), so
-like-colored particles crystallize into evenly-spaced membranes/chains instead of collapsing;
-**friction** dissipates energy so structures form and persist instead of staying a boiling gas;
-the **decoupled range** lets a weak attraction still reach the full `max_radius`.
-
-### 1.2 TOML format changes
-
-Rename one key and add three (all validated; `#[serde(deny_unknown_fields)]` stays on):
-
-```toml
-# before
-interaction_radius_max = 80.0
-
-# after
-min_radius = 20.0     # NEW  rest distance / repulsion boundary (default 20.0)
-max_radius = 80.0     # RENAME of interaction_radius_max (default 80.0)
-repel      = 1.0      # NEW  universal short-range repulsion strength (default 1.0)
-friction   = 0.5      # NEW  per-tick velocity damping, v *= 1-friction (default 0.5)
-```
-
-- `particle_radius`, `dt`, `force_scale`, `workers`, `[[particles]]`, `[[sources]]`,
-  `[[particles-attraction]]`, `[[particles-transformations]]` are unchanged.
-- `attraction` keeps meaning "rule factor" (tent peak) in `[-1, 1]`; `force_scale` keeps meaning
-  "global gain" (it multiplies both the tent and the repulsion, exactly like Particle Life's
-  `forceFactor`, so a negative `force_scale` still inverts everything).
-
-### 1.3 `config.rs` changes
-
-1. `RawConfig`: rename `interaction_radius_max` → `max_radius`; add `min_radius`, `repel`,
-   `friction` with defaults (`default_min_radius` = 20.0, `default_max_radius` = 80.0,
-   `default_repel` = 1.0, `default_friction` = 0.5).
-2. `Config`: rename `interaction_radius_max` → `max_radius`; add `min_radius`, `repel`,
-   `friction` (all `f32`).
-3. `resolve` validation:
-   - `min_radius` `positive_finite`.
-   - `max_radius` `positive_finite`, and **`max_radius > min_radius`** (strictly) — otherwise
-     the tent's half-range `(max_radius − min_radius)/2` is `0` (division by zero). Error message
-     names both keys.
-   - `repel` finite and `>= 0.0`.
-   - `friction` finite and in `[0.0, 1.0]` (`1.0` = full stop every tick; degenerate but legal).
-4. `Display`: print the new keys (drop `interaction max:`).
-
-### 1.4 `sim.rs` changes
-
-**Force model** (replaces `force_magnitude_fused` and the `force_cutoff`/`inv_cutoff` precompute):
-
-```rust
-/// Particle Life magnitude for an active pair (d in [0, max_radius]).
-/// Returns the raw value; the caller multiplies by `force_scale`.
-///   d <  min_radius : universal repulsion,  -repel at d=0, 0 at d=min_radius
-///   min_radius<=d<max_radius : tent, peak `attraction` at d=mid, 0 at both ends
-///   d >= max_radius : 0 (caller early-outs before the sqrt)
-pub(crate) fn force_magnitude_particle_life(
-    attraction: f32, d: f32, min_radius: f32, mid: f32, inv_half_range: f32, repel: f32,
-) -> f32 {
-    if d < min_radius {
-        repel * (d / min_radius - 1.0)
-    } else {
-        attraction * (1.0 - (d - mid).abs() * inv_half_range)
-    }
-}
-```
-
-- In `Sim::new`, **delete** the `force_cutoff` / `inv_cutoff` vectors and the `Sim` fields
-  (`force_cutoff`, `inv_cutoff`); they are no longer read. The force body needs only the scalar
-  `min_radius`, `max_radius`, `mid = (min_radius + max_radius) * 0.5`,
-  `inv_half_range = 2.0 / (max_radius - min_radius)`, `max_radius²`, and `repel` — all computed
-  once per tick in `forces()` (a handful of scalar ops) and passed through `ForceContext`.
-- `ForceContext`: drop `cutoff`/`inv_cutoff`; add `min_radius`, `max_radius` (or
-  `max_radius2 = max_radius * max_radius`), `mid`, `inv_half_range`, `repel`.
-- Rewrite the pair tail of `accumulate_chunk`:
-
-```rust
-let d2 = dx * dx + dy * dy;
-if d2 >= max_radius2 { return; }        // beyond range — skip the sqrt
-if d2 == 0.0 { return; }                // coincident: no direction
-let ci = particles[i].color_index as usize;
-let cj = particles[j].color_index as usize;
-let a = attraction[ci][cj];
-let d = d2.sqrt();
-let raw = force_magnitude_particle_life(a, d, min_radius, mid, inv_half_range, repel);
-let m = raw * force_scale;
-if m == 0.0 { return; }                 // exact zero (d == min_radius/max_radius, or a == 0 in tent region, or force_scale == 0)
-let inv = 1.0 / d;
-let (ux, uy) = (dx * inv, dy * inv);
-acc[i].0 += ux * m;  acc[i].1 += uy * m;
-acc[j].0 -= ux * m;  acc[j].1 -= uy * m;
-```
-
-Notes:
-- The `a == 0.0` sqrt-skip is **gone** — repulsion is independent of `a`, so an `a == 0` pair
-  still repels below `min_radius`. The only sqrt skip left is the squared-range early-out.
-- The `m == 0.0` guard stays (it now also covers the exact `d == min_radius`/`max_radius` and
-  the `a == 0` tent region; `m` is never spuriously negative — see symmetry below).
-- **Equal-and-opposite still holds exactly.** `attraction` is symmetric (first-rule-wins fills
-  both `[a][b]` and `[b][a]`), `d` is symmetric, and `min_radius`/`mid`/`inv_half_range`/`repel`
-  are global scalars, so `force(i,j) == force(j,i)` and the `−` term is exact. The pair-once +
-  chunk-fold structure is untouched.
-
-**Integrate (friction):**
-
-```rust
-fn integrate(&mut self) {
-    let dt = self.cfg.dt;
-    let damping = 1.0 - self.cfg.friction;
-    self.particles.par_iter_mut().for_each(|p| {
-        p.vx *= damping;
-        p.vy *= damping;
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-    });
-}
-```
-
-(Friction first, then position — matches Particle Life's `v *= …; pos += v·dt`. Per-particle and
-order-independent, so `par_iter_mut` stays bit-identical to serial.)
-
-**`cell_size`:** use `max_radius` in place of `interaction_radius_max`
-(`max(self.cfg.max_radius, touch_distance(self.cfg.particle_radius))`).
-
-**`collide` stays as-is** (a safety net). After A, `min_radius = 20 ≫ touch = 4`, so the
-universal repulsion keeps particles apart and `collide` becomes mostly inert on life-like configs.
-It is deliberately not removed (tick order is sacred; see §1.5).
-
-### 1.5 Determinism
-
-- Tick order (`emit → forces → integrate → wrap → collide → transform`) unchanged.
-- `workers`-chunked, pair-once, equal-and-opposite, fixed fold order — unchanged. `workers = 1`
-  still equals the serial decomposition.
-- Friction is a deterministic per-particle scalar op (no wall-clock, no thread scheduling).
-- **This is an output change** (new force curve + damping): regenerate the
-  `workers_1_is_bit_identical_to_prerefactor` golden (and its provenance comment). Recording
-  format `PTS1`/`VERSION = 1` is unchanged (the *bytes* change, not the layout).
-
-### 1.6 Tests
-
-- Config: `min_radius`/`max_radius`/`repel`/`friction` defaults; `max_radius <= min_radius`
-  rejected; `repel < 0` and `friction` out of `[0,1]` rejected; update `example_config_resolves`
-  and `minimal_config_applies_defaults` for the renamed/added keys.
-- Force model (`pub(crate)` helper, directly testable):
-  - repulsion region: `d=0 → -repel`, `d=min_radius → 0`, monotonic in between;
-  - tent: `d=min_radius → 0`, `d=mid → attraction`, `d=max_radius → 0`;
-  - `a == 0` still repels below `min_radius` (the key behavioral difference);
-  - symmetric/equal-and-opposite (reuse the existing sign/direction tests, which keep passing
-    for sign, and add a magnitude symmetry check).
-- Friction: velocity decays by exactly `1 − friction` each tick (a 2-particle hand config).
-- Regenerate the golden (§1.5); `parallel_equals_serial_chunks`,
-  `collision_detection_parallel_equals_serial`, `same_seed_is_deterministic` remain
-  self-consistency and keep passing. Verify the recording golden-byte test still passes (it pins
-  the *format*, not physics).
-
-### 1.7 Config-file migration
-
-- `perf.toml`: `max_radius = 80.0`, `min_radius = 20.0`, `repel = 1.0`, `friction = 0.5`
-  (life-like; the force benchmark now exercises the tent + repulsion branches).
-- `example.toml`: same life-like values (this is the "does it look alive" demo).
-- `collide.toml`: `max_radius = 12.0`, `min_radius = 1.0`, `repel = 0.0`, `friction = 0.0` —
-  keeps it a **pure collision** benchmark (no universal repulsion, no damping, no attraction →
-  forces are all zero, collide path unchanged).
-- `emit_transform.toml`: `max_radius = 60.0`, `min_radius = 20.0`, `repel = 1.0`,
-  `friction = 0.0` (keep it emit/transform-stressing; re-baseline).
-
----
-
-## 2. Part B — optional GPU backend (wgpu compute): **dropped**
-
-The wgpu backend was **implemented far enough to hit a blocking reliability wall and dropped**
-from this milestone. What happened, recorded honestly:
-
-- The full B1 skeleton was built and worked at small scale: headless wgpu device, counting-sort
-  binning + Hillis–Steele prefix sum + neighbor-gather forces + advance (all WGSL written from
-  scratch), a feature gate, `--backend cpu|gpu`, `bench --backend gpu`, and a CPU/GPU parity test
-  that passed (100 particles, 20 ticks: max position delta ≈ 1.0).
-- The readback pattern then failed **nondeterministically** after sustained batches of GPU work
-  (~50–290 un-polled ticks, threshold varied run to run): the staging-buffer map was rejected
-  (`BufferAsyncError`) or the buffer reported invalid mid-submission. Root cause was never pinned
-  exactly — it lives in the wgpu 30 API/core map-state lifecycle (map rejection via
-  `map_context.mapped_range`, then `Fallible::Invalid` buffer creation after enough work), not in
-  our kernels (a Validation error scope around the tick submissions stayed clean).
-- Rather than burn the milestone on an optional accelerator, **B is dropped**. The CPU engine
-  keeps every guarantee; the deterministic Part A stands alone.
-
-Decision log entry: "GPU backend dropped (wgpu 30 readback map-state reliability); revisit with a
-newer wgpu, a dedicated readback thread, or `map_buffer_on_submit` + pooled staging buffers, and
-re-open this plan section." Nothing from the B1 code remains in the tree; `Cargo.toml` has no
-wgpu/bytemuck/pollster, and no `gpu` feature.
-
-## 3. Measurement-first workflow
-
-Follow the established convention: baseline in Phase 0, re-measure after each phase, record in
-the tables at the bottom. Commands (target-dir pinned per the gotcha):
+## 1. Feature overview
 
 ```sh
-cargo build --release --example bench --target-dir /Users/clemento/Dev/Projects/particle-sim/target
-cargo test --release --target-dir /Users/clemento/Dev/Projects/particle-sim/target
-./target/release/examples/bench 200 perf.toml collide.toml emit_transform.toml
-cargo test --release --target-dir /Users/clemento/Dev/Projects/particle-sim/target -- --ignored profile_phase_breakdown --nocapture
-# live check: cargo run --release -- run example.toml   (is it "alive"?)
+cargo run -- gen                          # interactive
+cargo run -- gen --colors 8 --sources 2 --extra 6 --seed 42 --out world.toml
 ```
 
----
-
-## 4. Execution order
-
-1. **Phase 0 — baseline.** `bench` + phase breakdown on the three workloads; record below.
-2. **Phase 1 — Part A.** `config.rs` + `sim.rs` + configs; tests; regenerate golden; re-baseline;
-   manual live check of `example.toml` (tune `min_radius`/`max_radius`/`repel`/`friction` until it
-   reads as "life-like"). Record numbers.
-3. **Phase 2 — docs** (§5). *(Part B1 was planned here; dropped — §2.)*
+- Prompts (stdin) for anything not given as a flag: **number of colors**, **number of
+  source colors**, **number of extra reactions**, **output filename**.
+- Everything else is generated randomly from sensible ranges.
+- The output is a complete, valid `.toml` that round-trips through `Config::from_toml`.
 
 ---
 
-## 5. Docs to update
+## 2. The two guarantees, formalized
 
-- **ARCHITECTURE.md** — §5 "Force rule" (tent + repulsion + friction; decoupled range); §9
-  (interactive loop unchanged — no GPU mode); §12 performance (post-A rows only); §13 decision
-  log (new force model; GPU backend dropped + why; AGPL boundary note).
-- **AGENTS.md** — gotchas: the force magnitude is the Particle Life tent + universal repulsion
-  (changing it changes output → regen golden); friction in `integrate`; `max_radius`/`min_radius`
-  (renamed from `interaction_radius_max`); `wrap_pos` clamps `rem_euclid`'s `size` rounding.
-- **README.md** — TOML schema for the new keys (`min_radius`/`max_radius`/`repel`/`friction`,
-  `interaction_radius_max` renamed); no GPU section (backend dropped).
+Let `Colors = {0..N}` and `Sources ⊆ Colors`. A rule is `ingredients → products`
+(`products` may be empty = death).
 
----
+**Derivability (G1).** `derivable(c)` iff `c ∈ Sources`, or there is a rule with
+`c ∈ products` and **all** of whose ingredients are derivable. (This is an AND-hypergraph
+reachability, not a plain BFS.)
 
-## 6. Risks / non-goals
+**Extinguishability (G2).** `extinguishable(c)` iff there is a rule with `c ∈ ingredients`
+whose products are empty, **or** whose products are all extinguishable. (Mirror of G1,
+walked backward toward death rules.)
 
-- **A changes the canonical trajectory** (new curve + friction) — accepted; regenerate the golden.
-  Recording format untouched.
-- **A does not make the tick faster** — it may be a hair *slower* (one extra branch per pair,
-  repulsion needs the sqrt even for `a == 0`). The win is behavioral.
-- **Part B dropped** — see §2: the wgpu 30 readback map-state issue was not worth the milestone;
-  no GPU code remains, and the CPU determinism guarantee is untouched (there was never any GPU
-  code in the canonical path).
-- **Non-goals for now:** per-color-pair `min_radius`/`max_radius` matrices (SandboxScience's
-  extra variety; classic Particle Life uses global radii — revisit only if global radii prove
-  insufficient); SIMD on the CPU force loop; the GPU backend (§2).
+Both are monotone under adding rules (extra rules can only *help*), which the algorithm
+exploits: build a minimal "backbone" that forces both properties, then add free-form
+random rules on top.
 
 ---
 
-## Baseline (Phase 0) — measured 2026-08-14, load avg ~4, release, seed 1, workers per config
+## 3. The algorithm
 
-3 interleaved runs of `bench 200`; the middle value is reported. Phase breakdown on
-`perf.toml` (60 ticks): forces 20.301 ms/tick (85.6%), collide 3.189 (13.4%), integrate
-0.079, wrap 0.146, emit/transform ~0, total 23.716.
+### 3.1 Inputs
 
-| workload | ms/tick (CPU) |
+| question | flag | default | validation |
+|---|---|---|---|
+| number of colors | `--colors N` | 7 | `N >= 2` |
+| number of source colors | `--sources S` | 1 | `1 <= S <= N` |
+| extra reactions | `--extra K` | 6 | `K >= 0` |
+| output file | `--out FILE` | `generated.toml` | — |
+| seed | `--seed SEED` | OS entropy | any `u64` |
+
+### 3.2 Colors
+
+Generate `N` **distinct** 24-bit colors: repeatedly draw `r,g,b ∈ 0..=255` (via the seeded
+`ChaCha8Rng`), reject until the hex `#RRGGBB` is unique in the set.
+
+### 3.3 Sources
+
+Shuffle the colors; take the first `S` as sources. Each source gets a random position
+(`x,y ∈ [0,size)`) and a random `rate ∈ [0.5, 3.0]`.
+
+### 3.4 The backbone (this is the guarantee engine)
+
+Let `src = [s_0 .. s_{S-1}]` (first is the **root**) and `ns = [n_0 .. n_{M-1}]` (the
+`M = N - S` non-source colors, in random order).
+
+**Case `M == 0`** (every color is a source — reachability is trivially true): emit one
+death rule per source, `{s_j} → ∅`.
+
+**Case `M >= 1`:** emit the chain
+
+```
+{s_0} → {n_0}
+{n_0} → {n_1}
+ ...
+{n_{M-2}} → {n_{M-1}}
+{n_{M-1}} → ∅            # death (the terminal sink)
+{s_j} → {n_0}            # for each non-root source j = 1..S-1
+```
+
+**Proof sketch.**
+- *G1:* by induction, `n_i` is derivable for every `i` — `n_0` from `s_0`, and
+  `n_{i+1}` from `n_i`. So every non-source is derivable.
+- *G2:* `n_{M-1}` is extinguishable (`→ ∅`); by backward induction each `n_i` is
+  extinguishable (`→ n_{i+1}`); `s_0` and each `s_j` are extinguishable (`→ n_0`).
+
+Every backbone rule is **1 ingredient → 1 product** (or `1 → ∅`), quantity `1`, no
+co-ingredients, so the invariant is exact and trivially auditable. `max_firings` is random
+`∈ [1, 10]` (rate flavor only — it does not affect the guarantee). Backbone rules may
+optionally get a **blast** (`release_speed`, `blast_radius`) since they are single-product
+(recoil needs ≥2 products, so it is left to the extras).
+
+### 3.5 Extra reactions (richness, guarantees preserved)
+
+Emit `K` random rules. For each: pick a random arity — e.g. `1→1`, `2→1`, `1→2`,
+`2→2`, `1→∅`, `2→∅` — with random **existing** colors and random quantities
+`∈ [1, 3]`. Randomize `radius ∈ [min_radius, 2·max_radius]`, `max_firings ∈ [1, 10]`, and
+(with some probability) `release_speed ∈ [0, 8]` / `blast_radius ∈ [0, 1.5·max_radius]`.
+
+Because G1/G2 are monotone, these can never break the backbone's guarantees; they only add
+more production and death paths.
+
+### 3.6 Attraction matrix
+
+For each unordered pair `{i, j}` (including `i == j`), with probability ~`0.4`, emit a
+`[[particles-attraction]]` with a random `attraction ∈ [-1.0, 1.0]`. Emitting each pair at
+most once keeps the "first rule wins" symmetry semantics unambiguous.
+
+### 3.7 World / physics parameters
+
+Random within sensible ranges (defaults shown are the existing `config.rs` defaults):
+
+| key | range |
 |---|---|
-| perf.toml | 24.7 (24.215 / 24.865 / 24.706) |
-| collide.toml | 82.7 (83.714 / 82.749 / 82.467) |
-| emit_transform.toml | 423.9 (423.921 / 425.378 / 423.671) |
+| `x_size`, `y_size` | `512..=2048` (random) |
+| `dt` | `0.05..=0.15` |
+| `particle_radius` | `1.0..=4.0` |
+| `min_radius` | `10.0..=30.0` |
+| `max_radius` | `min_radius + 20 ..= min_radius + 80` (strictly `> min_radius`) |
+| `repel` | `0.5..=1.5` |
+| `friction` | `0.0..=0.5` |
+| `initial_speed` | `0.0..=15.0` |
+| `force_scale` | `0.5..=2.0` |
+| `workers` | `8` (fixed) |
+| per-color `count` | `300..=3000` |
 
-## After Part A — measured 2026-08-14, same load/session protocol as Phase 0
+### 3.8 Serialize and self-verify
 
-3 interleaved runs of `bench 200`; middle value reported. Phase breakdown on `perf.toml`
-(60 ticks): forces 20.685 ms/tick (86.8%), collide 2.914 (12.2%), integrate 0.082, wrap
-0.146, emit/transform ~0, total 23.828 (pre-A: forces 20.301, total 23.716 — ~neutral,
-forces +1.9% as predicted in §6: the `a == 0` sqrt-skip is gone and the uniform
-`max_radius` reach does more sqrts than the old `|a|·max_radius` cutoffs).
+1. Assemble a `RawConfig` (see §5) from all the above.
+2. `toml::to_string(&raw)` → the config text.
+3. **Self-verify:** parse it back with `Config::from_toml`, then run the two fixpoint
+   checks (§6). If either fails (a bug in the generator), return an internal error rather
+   than writing a broken file.
+4. Write the file (or print to stdout if `--out -`).
 
-| workload | ms/tick | note |
-|---|---|---|
-| perf.toml | 24.9 (24.862 / 24.866 / 25.293) | force model now tent+repel+friction |
-| collide.toml | 86.2 (86.217 / 86.802 / 85.817) | repel=0/friction=0 → unchanged path, but +4%: the force step still scans and sqrts every in-range pair before the `m == 0.0` guard (no `a == 0` skip) |
-| emit_transform.toml | 229.7 (226.795 / 229.659 / 232.796) | ~2× faster than 423.9: the new physics spreads the source pile (rest distance 20, friction 0) so far fewer close pairs and far fewer transforms fire (24498 vs 24494 particles) |
+---
 
-### Deviations from the plan (Phase 1)
+## 4. CLI design
 
-1. **`wrap_pos` clamp (bug the new model exposed).** `rem_euclid`'s f32 result can round up to
-   exactly `size` when the true remainder is within half an ulp below `size` (the toroidal
-   transform centroid landed at `-3.1e-6 mod 100` → `99.999997` → `100.0`). Pre-A physics
-   never reached it; the new model's asymmetric post-collide positions make it reachable, and
-   a particle at `x == x_size` breaks the `0 <= x < size` invariant. `wrap_pos` now clamps
-   `size` → `0.0` (same torus point). Pinned by a new `wrap_pos_edge_cases` assert; the golden
-   was regenerated after this change.
-2. **Transform tests isolate forces.** `transformation_consumes_and_spawns`,
-   `transformation_quantity_requires_mutual_touch`, and `transformation_centroid_respects_the_torus`
-   now set `repel = 0.0, friction = 0.0` (same rationale as collide.toml: the life-like
-   defaults' universal repulsion pushes an exactly-touching pair apart before collide, which
-   is correct new-model behavior but obscures the transform logic the tests pin).
-3. **The interactive cadence change rides along.** This working tree also carries the
-   superseded P1/P2 plan's spiral-of-death guard (`src/render.rs`:
-   `MAX_SIM_SECS_PER_FRAME`, `accumulate_ticks`, `settle_cadence`, the time-budgeted live
-   loop — previously uncommitted). It is unchanged by this milestone and documented in
-   ARCHITECTURE.md §9; it is listed here so the scope of the uncommitted delta is explicit.
-4. **Tent boundary skip (review finding).** The pair body now returns when the f32 `sqrt`
-   rounds `d` up to exactly `max_radius` (even though `d2 < max_radius²`), so the tent's
-   boundary factor — which can round far from 0, even negative, on degenerate narrow tents —
-   never applies. Bit-identical for all shipped configs and the golden (their boundary
-   factor is exactly 0.0); the oracle mirrors the skip.
+`main.rs` gains a `gen` subcommand (clap derive), alongside `run`/`play`. Behavior:
 
-### Post-review addition — random initial / emitted velocities (`initial_speed`)
+- `#[arg(long)] colors: Option<usize>`, `sources`, `extra`, `seed`, `out`.
+- For any missing value, prompt on stdin (`How many colors? [7] `), accept Enter for the
+  default, re-prompt on invalid input (e.g. `sources > colors`).
+- Print a one-line summary before/after writing: `N colors, S sources, R reactions →
+  wrote FILE.toml (reachable ✓, extinguishable ✓)`.
 
-User request: "at the start, every particle should have a random velocity and direction; the
-same for particles emitted by a source." Implemented as a config key, **`initial_speed`**
-(default `10.0`, validated `>= 0`), used by both `Sim::new` (initial placement) and `emit`
-(spawned particles):
+No window is opened; `gen` never touches `render` or the sim runtime.
 
-- Every placed/spawned particle gets a **uniform random direction** and a magnitude uniform
-  in `[0, initial_speed]`. The direction is sampled by **rejection in the unit disc**
-  (draw `(dx, dy)` uniformly in `[-1, 1]²` until `0 < dx²+dy² ≤ 1`, then normalize) —
-  deliberately **not** `(cos θ, sin θ)`, because f32 trig is not bit-stable across
-  platforms and would break the "byte-identical on any machine" guarantee.
-- The seeded `Rng` is now **retained on `Sim`** so `emit` can draw (previously it was only
-  used in `Sim::new`). Draw order is fixed (position, then velocity; rejection samples
-  variable), so determinism holds. `initial_speed = 0` skips the velocity draws entirely and
-  is **byte-identical to the pre-feature code** (including placement).
-- Config migrations: `perf.toml`/`example.toml`/index.html `initial_speed = 10.0`
-  (life-like); `collide.toml`/`emit_transform.toml` `initial_speed = 0.0` (their
-  benchmark character — frictionless ballistic velocities would destroy the
-  collision/transform workloads).
-- Tests: `random_velocity_helper_magnitude_and_direction`,
-  `initial_placement_has_random_velocities`, `emission_spawns_with_random_velocity`;
-  ~26 force/transform tests now set `initial_speed = 0.0` to keep testing rest-start
-  physics in isolation. The golden was re-captured from this tree (it uses the default
-  `initial_speed = 10`, so it exercises the placement and emission Rng draws).
-- Cost: the feature is creation-time only (one `random_velocity` per placed/spawned
-  particle), so per-tick cost is unchanged. A re-bench of `perf.toml` under heavy load
-  (load avg ~14, three runs: 32.0 / 29.0 / 24.1 ms/tick) brackets the pre-feature 24.9 —
-  the spread is load, not the feature; the "After Part A" numbers above still stand.
+---
 
-## After Part B1 — not applicable (Part B dropped, §2)
+## 5. Code changes
 
-There are no CPU-vs-GPU rows: the wgpu backend was removed from the tree during implementation
-(§2), so no GPU measurement was ever recorded here. The Part A numbers above are the final
-baseline for this plan.
+1. **`src/config.rs`** — add `#[derive(Serialize)]` to the private `RawConfig`,
+   `RawParticle`, `RawSource`, `RawTransformation`, `RawIngredient`, `RawAttraction`, and
+   add a `Serialize` impl for `Color` that writes its `#RRGGBB` hex string (mirroring its
+   existing `Deserialize`). The existing `#[serde(rename = "particles-transformations")]`
+   attributes apply to serialization too, so the keys come out right. (Defaults will be
+   emitted explicitly — verbose but valid.)
+2. **`src/generate.rs`** (new, library module) — the generator:
+   - `pub struct GenOptions { colors, sources, extra, seed: Option<u64> }`.
+   - `pub fn generate(opts: &GenOptions) -> Result<String, GenerateError>` — builds the
+     `RawConfig`, serializes, self-verifies, returns the TOML string.
+   - `fn all_reachable(...)`, `fn all_extinguishable(...)` (§6) as `pub(crate)` for tests.
+   - Uses `rand_chacha::ChaCha8Rng` seeded from `opts.seed` or `rand::random::<u64>()`
+     (the generator's RNG is **not** the sim's determinism RNG — it only shapes the config
+     text, which is then deterministic when run).
+3. **`src/lib.rs`** — `pub mod generate;`.
+4. **`src/main.rs`** — the `gen` subcommand: parse flags, prompt for missing inputs, call
+   `generate`, write the file.
+
+---
+
+## 6. Verification algorithms (precise)
+
+```text
+all_reachable(colors, sources, rules):
+    derivable = set(sources)
+    loop:
+        changed = false
+        for rule in rules:
+            if rule.products is empty: continue            # death rule
+            if all(ing.color in derivable for ing in rule.ingredients):
+                for prod in rule.products:
+                    if prod.color not in derivable:
+                        derivable.add(prod.color); changed = true
+        if not changed: break
+    return derivable == colors
+
+all_extinguishable(colors, rules):
+    extinguishable = {}
+    loop:
+        changed = false
+        for rule in rules:
+            ok = (rule.products is empty) or
+                 all(prod.color in extinguishable for prod in rule.products)
+            if ok:
+                for ing in rule.ingredients:
+                    if ing.color not in extinguishable:
+                        extinguishable.add(ing.color); changed = true
+        if not changed: break
+    return extinguishable == colors
+```
+
+Both run in `O(iterations · rules · max_arity)`, `iterations <= N`, so they're cheap for
+any realistic `N`. They are the *acceptance test* for the generator, run inside `generate`
+(§3.8) and as unit tests.
+
+---
+
+## 7. Tests
+
+**`src/generate.rs` unit tests:**
+- *Guarantee property (the important one):* for a grid of `(N, S)` — e.g. every
+  `N ∈ 2..=10`, every `S ∈ 1..=N`, several seeds — generate and assert
+  `all_reachable` and `all_extinguishable` both hold.
+- *Round-trip:* the returned string parses via `Config::from_toml` for many seeds.
+- *Determinism:* same `--seed` → byte-identical TOML; different seeds differ.
+- *Edge cases:* `S == N` (all sources → death rules only); `S == 1`; `N == 2`.
+- *Distinctness:* generated colors are all distinct.
+
+**`config.rs`:** a test that a hand-built `RawConfig` serializes and re-parses identically
+(round-trip of the new `Serialize` derives), and that `Color` serializes as `#RRGGBB`.
+
+**No sim/golden changes** — the generator doesn't touch the simulation or existing
+configs; `perf.toml`/`collide.toml`/`emit_transform.toml`/`config.toml` are untouched.
+
+---
+
+## 8. Docs to update
+
+- **README.md** — a "Generating random configs" section: the `gen` command, the questions,
+  the two guarantees (reachability + extinction), and the note that balance is *not*
+  guaranteed.
+- **AGENTS.md** — repo map entry for `src/generate.rs`; a gotcha that the generator's RNG
+  is config-generation-only (not part of the sim determinism tuple), and that it guarantees
+  G1/G2 via a backbone chain + monotone extras.
+- **ARCHITECTURE.md** — decision log row for the generator (backbone-chain construction +
+  fixpoint verification; why balance is out of scope).
+
+---
+
+## 9. Acceptance criteria
+
+- `cargo run -- gen --colors 8 --sources 2 --seed 1 --out /tmp/g.toml` writes a file that
+  `Config::from_toml` accepts.
+- For the generated file: every non-source color is derivable from a source, and every
+  color is extinguishable (checked by the generator itself and by the unit tests).
+- `cargo run -- gen` (interactive, Enter for defaults) works without crashing on EOF.
+- Full test suite stays green (no sim/golden changes).
+
+---
+
+## 10. Risks / non-goals
+
+- **Balance is not guaranteed** (and not attempted): a random config may drift/oscillate
+  like our hand-tuned ones did. Out of scope; the user tunes afterward (the two guarantees
+  only ensure the chemistry is *well-formed*, not *stable*).
+- **`Serialize` on `RawConfig` emits defaults verbatim** (verbose TOML) — acceptable; a
+  later polish pass could add `skip_serializing_if` to omit defaults.
+- **Non-goals:** a "nice" TOML pretty-printer with hand-written comments; config *editing*
+  or validation of arbitrary user TOML; any change to the sim physics or the existing
+  configs.

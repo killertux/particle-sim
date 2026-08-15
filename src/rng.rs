@@ -8,6 +8,10 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 /// Seeded PRNG for reproducible randomness.
+///
+/// `Clone`/`PartialEq` exist so tests can snapshot the stream and assert that
+/// a code path consumed (or did not consume) randomness.
+#[derive(Clone, PartialEq)]
 pub struct Rng(ChaCha8Rng);
 
 impl Rng {

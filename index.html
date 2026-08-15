@@ -100,15 +100,13 @@ particle_b = "#ff2d95"
 attraction = -0.35
 
 [[particles-transformations]]
-result = "#ff2d95"
-
-[[particles-transformations.particles]]
-particle = "#b0fb65"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#458ee7"
-quantity = 1
+ingredients = [
+  { particle = "#b0fb65", quantity = 1 },
+  { particle = "#458ee7", quantity = 1 },
+]
+products = [
+  { particle = "#ff2d95", quantity = 1 },
+]
 `,
 
   example: `x_size = 6144
@@ -155,15 +153,13 @@ particle_b = "#458ee7"
 attraction = -0.5
 
 [[particles-transformations]]
-result = "#b0fb65"
-
-[[particles-transformations.particles]]
-particle = "#1908ab"
-quantity = 1
-
-[[particles-transformations.particles]]
-particle = "#458ee7"
-quantity = 2
+ingredients = [
+  { particle = "#1908ab", quantity = 1 },
+  { particle = "#458ee7", quantity = 2 },
+]
+products = [
+  { particle = "#b0fb65", quantity = 1 },
+]
 `,
 
   perf: `x_size = 6144

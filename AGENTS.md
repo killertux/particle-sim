@@ -73,7 +73,11 @@ Breaking any of these breaks the product's core promise. Tests encode most of th
      (e.g. the `random_velocity` rejection loop, which draws a variable number of samples)
      changes every later trajectory for configs with `initial_speed > 0` → regenerate the
      golden. `initial_speed = 0` configs skip the velocity draws entirely and are
-     byte-identical to the pre-feature code.
+     byte-identical to the pre-feature code. The transform recoil (`release_speed > 0`
+     multi-product rules) draws `random_direction` once per **firing**, in firing order
+     (firings run rule order → firing index `0..max_firings`), **after** `emit`'s draws in
+     the tick order — configs with `release_speed == 0` on every rule draw no transform
+     `Rng` (their Rng sequence is unchanged; only the `v_share` product velocity differs).
    - The force step applies **equal-and-opposite** forces and processes each unordered pair
      `(i, j)`, `j > i`, exactly once. Floating-point addition is order-sensitive, so the
      **pair iteration order must stay fixed** (see the spatial-hash tests).
@@ -148,8 +152,10 @@ only).
 - **Config validation** (in `Config::resolve`, private): at least one `[[particles]]`;
   colors unique; attraction in `[-1,1]`; sources/attractions/transformations may only
   reference defined colors; symmetric attraction "first rule wins"; `rate >= 0`;
-  transformation quantities `>= 1` and non-empty ingredient list. Add new validation there
-  plus a test, not in `main.rs`.
+  transformation `ingredients` non-empty with `quantity >= 1` per entry; `products` may be
+  **empty** ("death") but each existing entry has `quantity >= 1`; `release_speed` /
+  `blast_radius` finite `>= 0` (defaults `0.0`); `max_firings >= 1` (default `1`, `0`
+  rejected). Add new validation there plus a test, not in `main.rs`.
 - **Headless CLI invariant:** `--headless` requires `--ticks`. `--ticks` is ignored in
   interactive mode (it only means "how many ticks to simulate" for headless).
 - **The benchmark test is `#[ignore]`d** and self-contained (mirrors `perf.toml`), so it
@@ -190,6 +196,39 @@ only).
   byte-identical to the pre-feature code; with `initial_speed > 0` the draw order (including
   the rejection loop's variable sample count) is part of the trajectory → changing any of it
   means regenerating the golden.
+- **The transform schema is `ingredients`/`products`** (+ optional `release_speed`,
+  `blast_radius`, `radius`, `max_firings`), not the old `result`/`particles` — the old keys
+  no longer parse (`deny_unknown_fields`). Each entry is `{ particle, quantity }` with
+  `quantity >= 1`; `ingredients` must be non-empty, `products` may be **empty** (death).
+  `Transformation` resolved fields: `ingredients`, `products` (`Vec<Ingredient>`),
+  `release_speed`, `blast_radius` (both `>= 0`, default `0.0`), `radius` (`>= 0`, default
+  `min_radius`), and `max_firings` (`u32 >= 1`, default `1`, `0` rejected).
+- **The reaction distance is `radius`, not the collision touch distance.** Ingredients must
+  be mutually within `rule.radius` to react; `radius` defaults to the config `min_radius`
+  (the rest distance), so life-like configs (universal repulsion keeps particles ~
+  `min_radius` apart) react without setting it. The old hard-core touch semantics made
+  multi-ingredient rules silently never fire under repulsion — set `radius` explicitly
+  (e.g. `radius = 4.0`) only to pin a fixed small reaction distance.
+- **Products are momentum-conserving** (`v_share = P / n_products`, where `P` is the
+  consumed particles' total velocity summed in `selected` order) — the old behavior spawned
+  at rest. `release_speed > 0` adds energy: **recoil** for `n_products >= 2` (first two
+  products get `± release_speed·û` along `random_direction`, one `Rng` draw per firing) and
+  **blast** for `n_products == 1` (product + lowest-index neighbor within `blast_radius`
+  pushed apart along the geometric `wrap_delta` axis, **no** `Rng` draw; coincident
+  `d2 == 0` candidates are skipped and no in-range neighbor means the energy is lost).
+  Changing the recoil draw order changes later trajectories for configs with
+  `release_speed > 0` → regenerate the golden (see §Non-negotiables 1).
+- **A rule fires up to `max_firings` times per tick** (default `1` == the old
+  single-firing body, byte-identical), re-running the greedy match each time and stopping
+  at the first miss; a firing's products are visible to the **next firing of the same
+  rule** (within-rule feed-forward) and to later rules. Each recoil firing is an `Rng`
+  draw, in firing order — part of the determinism tuple. `products = []` is **death**:
+  consume the ingredients and spawn nothing, no `Rng`, `release_speed`/`blast_radius`
+  ignored — the mass sink that balances sources. Configs that set `max_firings > 1` or use
+  death change output (they are new configs); the default leaves the golden untouched.
+  Self-feeding rules (product color ⊆ ingredient colors, e.g. `1 A → 2 A`) grow the count
+  by up to `max_firings` per tick — bounded and deterministic, but a foot-gun: keep
+  `max_firings` modest (each firing is a full greedy match, O(k·n) worst case).
 
 ## Testing
 
