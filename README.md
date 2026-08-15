@@ -314,6 +314,13 @@ construction:
   produces (`Σ input mass > Σ output mass`), and `friction` is always `0.0`: mass is
   "burned" into speed while momentum stays conserved.
 
+The output is self-documenting: it starts with a `#` header noting the seed (re-run the
+same `gen` command with it to reproduce the file byte-for-byte) and the three guarantees,
+and every field — world size, `dt` (always `0.1`), `spawn_grace` (always `8`), and each
+particle/source/attraction/reaction entry — carries a one-line `#` comment above it.
+Comments are stripped when the file is parsed, so they change nothing about how the config
+runs.
+
 The generator builds a minimal "backbone" chain — root source → every non-source in order
 → a terminal death rule, plus each other source into the chain head — that forces both
 properties, then adds `--extra` random reactions on top (they can only add more

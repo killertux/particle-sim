@@ -12,8 +12,9 @@
 //!   (No color piles up forever with no way out.)
 //! - **G3 — mass-decreasing chemistry:** every rule with products consumes
 //!   more mass than it produces (`Σ input mass > Σ output mass`); `friction`
-//!   is always `0.0`. Mass is "burned" into speed while momentum stays
-//!   conserved — the plan.md "Mass (weight) + momentum" chemistry.
+//!   is always `0.0` and `dt` is always `0.1` (constants, not draws). Mass is
+//!   "burned" into speed while momentum stays conserved — the plan.md "Mass
+//!   (weight) + momentum" chemistry.
 //!
 //! The construction is a minimal "backbone" chain that forces both properties,
 //! plus free-form random extras on top — G1/G2 are monotone under adding
@@ -93,11 +94,13 @@ impl std::error::Error for GenerateError {}
 
 /// Generate a complete, valid config TOML string (plan.md §3.8).
 ///
-/// The returned text round-trips through [`Config::from_toml`], and all three
-/// guarantees ([`all_reachable`] / [`all_extinguishable`] /
-/// [`all_mass_decreasing`]) are re-checked before the text is returned — an
-/// internal failure surfaces as [`GenerateError::Internal`] instead of a
-/// broken file.
+/// The returned text is decorated with a provenance header and one `#`
+/// comment above every field/table (see [`decorate`]), so the file is
+/// self-documenting. It round-trips through [`Config::from_toml`], and all
+/// three guarantees ([`all_reachable`] / [`all_extinguishable`] /
+/// [`all_mass_decreasing`]) are re-checked on the decorated text before it is
+/// returned — an internal failure surfaces as [`GenerateError::Internal`]
+/// instead of a broken file.
 pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
     if opts.colors < 2 {
         return Err(GenerateError::InvalidInput(format!(
@@ -128,6 +131,12 @@ pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
     let text = toml::to_string(&raw).map_err(|e| {
         GenerateError::Internal(format!("could not serialize generated config: {e}"))
     })?;
+    // Decorate the text: a provenance header plus one `#` comment above every
+    // field/table, so the file is self-documenting. This is a pure text pass
+    // anchored on the serializer's deterministic line shapes — it draws no
+    // RNG and TOML parsers strip comments, so the self-verify below checks
+    // exactly the bytes that get written.
+    let text = decorate(&text, seed);
 
     // Self-verify: parse back through the real config pipeline, then re-run
     // the three guarantees (G1/G2 fixpoints + G3 mass-decreasing). A failure
@@ -157,6 +166,123 @@ pub fn generate(opts: &GenOptions) -> Result<String, GenerateError> {
         ));
     }
     Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Comment decoration
+// ---------------------------------------------------------------------------
+
+/// One-line `#` comment explaining a generated table header (the section the
+/// following entries belong to).
+fn table_comment(header: &str) -> Option<&'static str> {
+    Some(match header {
+        "[[particles]]" => "One entry per particle color (the world's palette).",
+        "[[sources]]" => "A mobile, immortal emitter particle.",
+        "[[particles-attraction]]" => "Attraction between two colors (symmetric; first rule wins).",
+        "[[particles-transformations]]" => "A reaction: consumes the ingredients, spawns the products.",
+        "[[particles-transformations.ingredients]]" => "One ingredient entry: a color consumed by this rule.",
+        "[[particles-transformations.products]]" => "One product entry: a color spawned by this rule.",
+        _ => return None,
+    })
+}
+
+/// One-line `#` comment explaining a generated field, keyed by the current
+/// section (the exact `[[…]]` header line, `""` = top level) + field name.
+/// `key` is the text before `" = "` on the line, so the match is independent
+/// of the values. Lines the serializer emits for other shapes (e.g. the
+/// indented lines of a multi-line array) never produce a known key and are
+/// left alone.
+fn field_comment(section: &str, key: &str) -> Option<&'static str> {
+    Some(match (section, key) {
+        ("", "x_size") => "World width (torus).",
+        ("", "y_size") => "World height (torus).",
+        ("", "dt") => "Timestep: world units advanced per tick (fixed at 0.1).",
+        ("", "particle_radius") => "Particle radius (visual + collision).",
+        ("", "min_radius") => "Rest distance: repulsion below, attraction above (tent peak).",
+        ("", "max_radius") => "Attraction reach: the tent falls to zero at this distance.",
+        ("", "repel") => "Universal repulsion strength for overlapping pairs.",
+        ("", "friction") => "Velocity damping per tick (0.0 = momentum conserved).",
+        ("", "initial_speed") => "Max random speed of placed and source-emitted particles.",
+        ("", "force_scale") => "Global multiplier on all attraction/repulsion forces.",
+        ("", "workers") => "Force/collision chunk count (part of the determinism tuple).",
+        ("", "spawn_grace") => "Ticks a newborn must survive before it may react.",
+        ("[[particles]]", "color") => "Color (hex RRGGBB).",
+        ("[[particles]]", "count") => "Initial particles of this color placed in the world.",
+        ("[[particles]]", "mass") => "Per-color mass: a = F/m; momentum = m·v.",
+        ("[[sources]]", "particle") => "Color this source emits.",
+        ("[[sources]]", "x") => "Initial x position (world units).",
+        ("[[sources]]", "y") => "Initial y position (world units).",
+        ("[[sources]]", "rate") => "Emissions per tick.",
+        ("[[sources]]", "vx") => "Initial velocity x (world units per tick).",
+        ("[[sources]]", "vy") => "Initial velocity y (world units per tick).",
+        ("[[sources]]", "spawn_radius") => "Square spawn jitter; 0.0 = exact at the source.",
+        ("[[particles-attraction]]", "particle_a") => "First color of the pair.",
+        ("[[particles-attraction]]", "particle_b") => "Second color of the pair.",
+        ("[[particles-attraction]]", "attraction") => "Attraction factor in [-1, 1]; negative = repulsion.",
+        ("[[particles-transformations]]", "products") => {
+            "Death rule: nothing is spawned (the mass sink)."
+        }
+        ("[[particles-transformations]]", "release_speed") => {
+            "Extra energy per firing: recoil (>= 2 products) or blast (1 product)."
+        }
+        ("[[particles-transformations]]", "blast_radius") => {
+            "Blast reach for single-product rules; ignored otherwise."
+        }
+        ("[[particles-transformations]]", "radius") => {
+            "Reaction distance; omitted = min_radius (the rest distance)."
+        }
+        ("[[particles-transformations.ingredients]]", "particle") => "Ingredient color.",
+        ("[[particles-transformations.ingredients]]", "quantity") => {
+            "Consumed per firing (2..=5 total across all ingredients)."
+        }
+        ("[[particles-transformations.products]]", "particle") => "Product color.",
+        ("[[particles-transformations.products]]", "quantity") => {
+            "Spawned per firing (1..=10 total across all products)."
+        }
+        _ => return None,
+    })
+}
+
+/// Insert the provenance header and one `#` comment above every generated
+/// field and table header, so the file is self-documenting. Comments are
+/// anchored on the serializer's deterministic line shapes (struct field order
+/// + schema keys — `deny_unknown_fields` means no nested struct can collide
+/// with a top-level key), so this is a pure text pass that never needs the
+/// values and never changes the RNG sequence.
+fn decorate(text: &str, seed: u64) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len() + text.len() / 3);
+    let _ = writeln!(
+        out,
+        "# Generated by `particle-sim gen --seed {seed}`; re-run with this seed to reproduce the file."
+    );
+    let _ = writeln!(
+        out,
+        "# Guarantees: every color reachable (G1) and extinguishable (G2); every rule mass-decreasing (G3)."
+    );
+
+    let mut section = ""; // the enclosing `[[…]]` header, "" = top level
+    for line in text.lines() {
+        if line.starts_with("[[") {
+            section = line;
+            // Blank line before each table for readability (never before the
+            // very first line, which follows the provenance header).
+            if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            if let Some(comment) = table_comment(line) {
+                let _ = writeln!(out, "# {comment}");
+            }
+        } else if let Some((key, _)) = line.split_once(" = ") {
+            if let Some(comment) = field_comment(section, key) {
+                let _ = writeln!(out, "# {comment}");
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// True when every rule consumes **at least two ingredient particles** — the
@@ -264,15 +390,19 @@ pub(crate) fn all_extinguishable(cfg: &Config) -> bool {
 /// (and pinned by the determinism tests): changing any draw here changes every
 /// generated config for a given seed. The order is:
 ///
-/// world/physics (§3.7) → distinct colors (§3.2) → source shuffle (§3.3) →
-/// per-color masses (§3.2, mass feature) → per-color counts → source
-/// positions/rates → backbone rules (§3.4) → extra rules (§3.5) → attraction
-/// pairs (§3.6).
+/// world/physics (§3.7, minus the fixed `dt = 0.1` and `friction = 0.0`
+/// constants) → distinct colors (§3.2) → source shuffle (§3.3) → per-color
+/// masses (§3.2, mass feature) → per-color counts → source positions/rates →
+/// backbone rules (§3.4) → extra rules (§3.5) → attraction pairs (§3.6).
 fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
-    // §3.7 world / physics parameters.
+    // §3.7 world / physics parameters. `dt` is fixed at 0.1 — the canonical
+    // sim timestep (10 ticks per sim-second, matching the config default) —
+    // so generated configs don't run at arbitrary speeds. This removed one
+    // Rng draw — generated configs for a given seed changed once, an accepted
+    // consequence of the feature (same as friction below).
     let x_size = rng.random_range(512..=2048u64);
     let y_size = rng.random_range(512..=2048u64);
-    let dt = rng.random_range(0.05..=0.15);
+    let dt = 0.1;
     let particle_radius = rng.random_range(1.0..=4.0);
     let min_radius = rng.random_range(10.0..=30.0);
     // Strictly > min_radius (validation requires it; the tent needs a peak).
@@ -363,10 +493,15 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
             // so generated worlds aren't anchored.
             vx: rng.random_range(-5.0..=5.0),
             vy: rng.random_range(-5.0..=5.0),
-            // No spawn jitter: generated worlds use the default exact-position
-            // spawn (0.0, no extra Rng draws — the generator's draw order is
-            // pinned by the per-seed byte-identity tests).
-            spawn_radius: 0.0,
+            // Spawn jitter: uniform square jitter up to the rest distance, so
+            // a source's emitted batch spreads across a reaction-sized
+            // neighborhood instead of stacking at the point source. It never
+            // exceeds a rule's reaction radius (every generated rule has
+            // `radius >= min_radius`), matching the opt-in guidance. One
+            // extra Rng draw per source — generated configs for a given seed
+            // changed once (the generator's draw order is pinned by the
+            // per-seed byte-identity tests).
+            spawn_radius: rng.random_range(0.0..=min_radius),
         })
         .collect();
 
@@ -531,10 +666,13 @@ fn build_raw(opts: &GenOptions, rng: &mut ChaCha8Rng) -> RawConfig {
         initial_speed,
         force_scale,
         workers: 8,
-        // The default spawn grace: generated configs don't set it, so this
-        // keeps the serialized output explicit (like `workers = 8`) while
-        // resolving to the same 1-tick grace as an omitted key.
-        spawn_grace: 1,
+        // Generated worlds get a generous spawn grace: a newborn particle
+        // must survive 8 complete ticks before it may react (age >= 8), so
+        // source emissions and transform products form a visible, tuneable
+        // population cloud instead of reacting/dying almost instantly. It is
+        // a plain config value — no Rng draw — so the draw order is
+        // unaffected.
+        spawn_grace: 8,
         particles,
         sources: source_entries,
         particles_attraction: attractions,
@@ -782,6 +920,89 @@ mod tests {
         assert_eq!(a, b, "same seed must produce byte-identical TOML");
         let c = generate_ok(8, 3, 7, 100);
         assert_ne!(a, c, "different seeds must produce different configs");
+    }
+
+    #[test]
+    fn dt_is_always_0_1_and_spawn_grace_always_8() {
+        // These two are constants of the generator (not draws): every
+        // generated config runs at the canonical 0.1 timestep and gives
+        // newborns an 8-tick reaction grace, regardless of seed.
+        for seed in 0..10u64 {
+            let text = generate_ok(7, 2, 6, seed);
+            assert!(
+                text.contains("\ndt = 0.1\n"),
+                "seed {seed}: expected a fixed `dt = 0.1`, got:\n{text}"
+            );
+            assert!(
+                text.contains("\nspawn_grace = 8\n"),
+                "seed {seed}: expected a fixed `spawn_grace = 8`, got:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_sources_have_spawn_radius_variation() {
+        // Spawn jitter is a real draw per source (uniform on [0, min_radius]),
+        // so generated worlds don't stack every emission at the point source —
+        // and it never exceeds `min_radius`, the smallest reaction radius any
+        // generated rule can have.
+        let mut total = 0;
+        let mut nonzero = 0;
+        let mut max_radius_ratio = 0.0f32;
+        for seed in 0..12u64 {
+            let cfg = Config::from_toml(&generate_ok(5, 2, 4, seed)).unwrap();
+            for s in &cfg.sources {
+                total += 1;
+                nonzero += (s.spawn_radius > 0.0) as usize;
+                assert!(
+                    (0.0..=cfg.min_radius).contains(&s.spawn_radius),
+                    "seed {seed}: spawn_radius {} outside [0, min_radius {}]",
+                    s.spawn_radius,
+                    cfg.min_radius
+                );
+                max_radius_ratio = max_radius_ratio.max(s.spawn_radius / cfg.min_radius);
+            }
+        }
+        assert_eq!(
+            nonzero, total,
+            "expected some spawn jitter on every source ({nonzero}/{total})"
+        );
+        assert!(
+            max_radius_ratio > 0.5,
+            "spawn radii should spread across [0, min_radius], max ratio {max_radius_ratio}"
+        );
+    }
+
+    #[test]
+    fn every_generated_field_has_a_comment_above_it() {
+        for seed in 0..8u64 {
+            let text = generate_ok(6, 2, 5, seed);
+            // Provenance header, and the decorated text must still parse.
+            assert!(
+                text.starts_with("# Generated by `particle-sim gen --seed "),
+                "seed {seed}: missing provenance header:\n{text}"
+            );
+            Config::from_toml(&text).expect("decorated config must still parse");
+
+            // Invariant: every non-blank, non-comment line (a field or a
+            // `[[…]]` table header) is immediately preceded by a `#` comment
+            // line — so every generated field is explained, once per
+            // occurrence.
+            let mut prev_was_comment = true; // the header comment leads
+            for line in text.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    if !line.is_empty() {
+                        prev_was_comment = true;
+                    }
+                    continue;
+                }
+                assert!(
+                    prev_was_comment,
+                    "seed {seed}: line has no comment above it: {line:?}\n{text}"
+                );
+                prev_was_comment = false;
+            }
+        }
     }
 
     #[test]

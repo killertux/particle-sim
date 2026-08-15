@@ -328,6 +328,10 @@ only).
   head) and the monotone extras on top; `generate` serializes, re-parses through
   `Config::from_toml`, and re-runs the fixpoint checks **plus `all_mass_decreasing` (G3)**
   before returning, so a broken config is an internal error, never a written file. The
+  emitted text is decorated with a provenance header plus one `#` comment above every
+  field/table (`decorate` in `generate.rs`) — a pure text post-pass anchored on the
+  serializer's deterministic line shapes: no `Rng` impact, and TOML parsers strip comments,
+  so the self-verify still checks the exact written bytes. The
   draw order in `build_raw` is fixed (world/physics → colors → source shuffle → **masses**
   → counts → sources → backbone → extras → attraction) and pinned by the per-seed
   byte-identity tests — don't reorder draws. Mass assignment guarantees the backbone is
@@ -335,7 +339,9 @@ only).
   U[0.25, 2·src_mass)` (open range), and the chain multiplies by `U[0.6, 0.95]` with a
   `0.25` floor (non-increasing) — every `{n_i, s_0} → {n_{i+1}}` is then mass-decreasing
   because `x + x == 2x` exactly and `m ≤ 8` (no rounding-to-self). `friction` is always
-  `0.0` (removed one draw). Extras are retried up to 5× to find mass-decreasing products
+  `0.0` (removed one draw). Each source draws `spawn_radius = U[0, min_radius]` (one draw
+  per source, after `vx`/`vy` — batch spacing, never larger than the smallest rule
+  radius). Extras are retried up to 5× to find mass-decreasing products
   and fall back to death — **the acceptance sums (`m_in`/`m_out`) and the
   `all_mass_decreasing` self-check must both run in f64** (masses are f32, exact in f64;
   quantities ≤ 10): an f32 acceptance can round `m_out < m_in` for a mass-identical rule
