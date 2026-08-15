@@ -77,6 +77,10 @@ enum Command {
         #[arg(long)]
         seed: Option<u64>,
 
+        /// Audition K candidates and keep the liveliest (0 = off)
+        #[arg(long)]
+        audition: Option<usize>,
+
         /// Output file (default generated.toml; "-" prints to stdout)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -100,8 +104,9 @@ fn main() -> ExitCode {
             sources,
             extra,
             seed,
+            audition,
             out,
-        } => cmd_gen(colors, sources, extra, seed, out.as_deref()),
+        } => cmd_gen(colors, sources, extra, seed, audition, out.as_deref()),
     };
 
     match result {
@@ -192,14 +197,20 @@ fn cmd_play(file: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Handle `gen`: collect the four inputs (flags or interactive prompts),
-/// generate the config, self-verify it (inside `generate`), and write the file
-/// (or print it to stdout for `--out -`).
+/// Handle `gen`: collect the inputs (flags or interactive prompts), generate
+/// the config, self-verify it (inside `generate`), and write the file (or
+/// print it to stdout for `--out -`).
+///
+/// `audition` (default 6, `0` = off) generates that many candidates from
+/// sub-seeds of the master seed, runs each through the real sim, and keeps the
+/// best-scoring one — so it costs `K` headless runs of
+/// `generate::AUDITION_TICKS` ticks each.
 fn cmd_gen(
     colors: Option<usize>,
     sources: Option<usize>,
     extra: Option<usize>,
     seed: Option<u64>,
+    audition: Option<usize>,
     out: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let colors = match colors {
@@ -214,16 +225,27 @@ fn cmd_gen(
         Some(v) => v,
         None => prompt_usize("How many extra reactions?", 6, 0, None),
     };
+    let audition = match audition {
+        Some(v) => v,
+        None => prompt_usize("How many audition candidates? (0 = off)", 6, 0, Some(64)),
+    };
     let out = match out {
         Some(p) => p.to_path_buf(),
         None => PathBuf::from(prompt_string("Output file?", "generated.toml")),
     };
 
+    if audition > 0 {
+        eprintln!(
+            "auditioning {audition} candidates ({} ticks each)…",
+            generate::AUDITION_TICKS
+        );
+    }
     let text = generate::generate(&GenOptions {
         colors,
         sources,
         extra,
         seed,
+        audition,
     })
     .map_err(|e| e.to_string())?;
     // Count the reactions for the summary (re-parse is cheap and re-checks the
